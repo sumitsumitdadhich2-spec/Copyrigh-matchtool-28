@@ -192,6 +192,7 @@ export async function PUT(req: Request) {
         ? { ytVisibility: st.ytVisibility }
         : {}),
       ...(st.ytAutoDeleteAtEnd !== undefined ? { ytAutoDeleteAtEnd: Boolean(st.ytAutoDeleteAtEnd) } : {}),
+      ...(st.ytMergedSingleUpload !== undefined ? { ytMergedSingleUpload: Boolean(st.ytMergedSingleUpload) } : {}),
       ...(st.ytUploadConcurrency !== undefined
         ? { ytUploadConcurrency: Math.max(1, Math.min(5, Math.floor(Number(st.ytUploadConcurrency) || 3))) }
         : {}),

@@ -2174,7 +2174,15 @@ export class YtStudioBrowserController {
           // then click Save (#done-button) and VERIFY the Visibility step actually closes!
           // Keep waiting while the upload % is still moving (up to 8 min); give up only when it
           // has not changed for 90s, and log what the dialog shows so a stuck upload is visible.
-          const hardDeadline = Date.now() + 8 * 60_000;
+          // Bigger files (e.g. the single merged upload) get more time: 8 min + 1 min per 10 MB, max 60 min.
+          const uploadSizeMb = (() => {
+            try {
+              return fs.statSync(clipPath).size / (1024 * 1024);
+            } catch {
+              return 0;
+            }
+          })();
+          const hardDeadline = Date.now() + Math.min(60, 8 + Math.ceil(uploadSizeMb / 10)) * 60_000;
           let lastProgTxt = '';
           let lastProgChangeAt = Date.now();
           let lastProgLogAt = 0;
@@ -2415,6 +2423,11 @@ export class YtStudioBrowserController {
             }
           }
 
+          // Channel not verified for long videos (merged upload > 15 min): not an upload limit.
+          if (!shareUrl && !readyToSaveSeen && /longer\s+than\s+15\s+minutes|verify[^.]{0,40}(?:phone|account)[^.]{0,60}longer|video\s+is\s+too\s+long/i.test(stuckDialogText)) {
+            await this.dismissAllUploadDialogs(uploadPage).catch(() => {});
+            throw new Error(`YT_TOO_LONG: YouTube did not accept a video this long (channel not verified for >15 min videos). Dialog: "${stuckDialogText.slice(0, 160)}"`);
+          }
           if (!shareUrl && !readyToSaveSeen) {
             // The upload never became a video on YouTube. Two such windows in a row (or a limit
             // message) = YouTube's upload limit: stop uploading for 60 min instead of wasting
@@ -2480,7 +2493,7 @@ export class YtStudioBrowserController {
             `[W${String(windowNumber).padStart(2, '0')}] Attempt ${attempt}/2 failed: ${msg}`,
             'error'
           );
-          if (msg.startsWith('YT_UPLOAD_LIMIT:')) {
+          if (msg.startsWith('YT_UPLOAD_LIMIT:') || msg.startsWith('YT_TOO_LONG:')) {
             // No 2nd attempt: the upload page is released in finally below.
             throw lastErr;
           }

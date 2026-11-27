@@ -20,6 +20,7 @@ import {
   verifyStudioMovie360pFile,
 } from './media'
 import { probeDuration } from './ffmpeg'
+import { buildMergedWindowsVideo, MERGED_WINDOW_NUMBER } from './studio-merged-upload'
 import { CancelToken, FfmpegCancelled } from './ffmpeg-pool'
 import {
   cleanStaleWindowClipPartials,
@@ -36,6 +37,7 @@ import {
   buildParallelWindowsFromMinuteInput,
   clipMatchToShortSegment,
   deriveChunkIndexForMovieTime,
+  formatParallelTimecode,
   mergeParallelWindowResults,
   splitParallelWindowInHalf,
   type ParallelMergedReport,
@@ -1117,6 +1119,16 @@ export class StudioParallelManager {
     Promise<{ ytUrl: string; ytVideoId: string; reused: boolean } | null>
   >()
   private startWindowClipTask?: (w: ParallelWindowState) => Promise<WindowClipResult>
+  /**
+   * Single merged upload (setting "Single merged upload"): one YouTube video for all pending
+   * windows of this run; each window uses its own start/end inside it. null result = fall back
+   * to the old per-window uploads.
+   */
+  private mergedUploadPromise: Promise<{
+    ytUrl: string
+    ytVideoId: string
+    byWindow: Map<number, { startSec: number; endSec: number }>
+  } | null> | null = null
   private clipsReady = 0
   private clipsTotal = 0
   private clipsExtracting = false
@@ -2361,6 +2373,7 @@ export class StudioParallelManager {
           this.clipCancelToken = new CancelToken()
           this.windowClipPromises.clear()
           if (this.windowYtUploadPromises) this.windowYtUploadPromises.clear()
+          this.mergedUploadPromise = null
           this.clipExtractWaitQueue = []
           this.clipExtractActiveCount = 0
           cleanStaleWindowClipPartials(this.scanId)
@@ -3107,6 +3120,22 @@ export class StudioParallelManager {
               const cfg = await loadStudioUserConfig(this.username || 'admin')
               const scanPrefixShort = this.scanId.slice(0, 8)
 
+              // Single merged upload: one video for all pending windows. Success -> every window
+              // is ready at once and the per-window Content check / uploads are skipped.
+              if (cfg.ytMergedSingleUpload !== false) {
+                this.appendCombinedLog({
+                  workerId: 'SYS',
+                  level: 'INFO',
+                  step: 'merged upload start',
+                  message: `Single merged upload: joining ${pendingWins.length} window clip(s) into 1 video, uploading once...`,
+                })
+                const mergedRes = await this.ensureMergedUpload(pendingWins)
+                if (mergedRes) {
+                  this.ytInitialContentSyncDone = true
+                  return
+                }
+              }
+
               // Step 3A: First check YouTube Studio Content page so any already-uploaded Unlisted windows
               // unlock for AI Studio workers immediately, and any Draft / Draft (Blocked) rows convert to
               // Unlisted one-by-one (unlocking each window for AI Studio workers the instant it converts!).
@@ -3373,6 +3402,8 @@ export class StudioParallelManager {
           const delRes = await globalYtStudioController.deleteAllChannelVideos(
             this.username || 'admin',
           )
+          markClipYtDeleted(this.scanId, MERGED_WINDOW_NUMBER)
+          this.mergedUploadPromise = null
           for (const w of this.windows) {
             markClipYtDeleted(this.scanId, w.windowNumber)
             w.ytUrl = null
@@ -3982,8 +4013,22 @@ export class StudioParallelManager {
       const latestScanRecord = getScan(this.scanId)
       const shortYoutubeUrl = latestScanRecord?.shortYoutubeUrl || null
       let movieYoutubeUrl: string | null = latestScanRecord?.movieYoutubeUrl || null
+      let movieYoutubeRange: { startSec: number; endSec: number } | null = null
 
-      if (windowClip && (this.usingOriginalMovieClips || Boolean(cfg.encryptedYtCookies))) {
+      // Single merged upload: this window's part of the one merged video
+      if (windowClip && this.usingOriginalMovieClips && cfg.ytMergedSingleUpload !== false && this.mergedUploadPromise) {
+        const mergedRes = await this.mergedUploadPromise.catch(() => null)
+        const r = mergedRes?.byWindow.get(win.windowNumber)
+        if (mergedRes && r) {
+          movieYoutubeUrl = mergedRes.ytUrl
+          movieYoutubeRange = r
+          win.stage = 'link ready'
+          win.summaryText = `Merged YT link (${formatParallelTimecode(r.startSec)}–${formatParallelTimecode(r.endSec)})`
+          this.persistStateToDisk()
+        }
+      }
+
+      if (!movieYoutubeRange && windowClip && (this.usingOriginalMovieClips || Boolean(cfg.encryptedYtCookies))) {
         // If a background YT upload promise is already running for this window, await it first
         const existingUploadPromise = this.windowYtUploadPromises?.get(win.id)
         if (existingUploadPromise) {
@@ -4050,6 +4095,7 @@ export class StudioParallelManager {
         shortStartSec: 0,
         shortEndSec: this.shortDurationSec,
         movieYoutubeUrl,
+        movieYoutubeRange,
         movieDriveFileName: effectiveMovieDriveFileName,
         movieLocalPath: windowClip ? windowClip.clipPath : this.movieLocalPath,
         movieStartSec: win.startSec,
@@ -4424,6 +4470,148 @@ export class StudioParallelManager {
         }
       }
     }
+  }
+
+  /**
+   * Build + upload ONE merged video for the given windows (once per run, shared by all workers).
+   * Resolves null on any failure so callers fall back to per-window uploads.
+   */
+  private ensureMergedUpload(wins: ParallelWindowState[]) {
+    if (this.mergedUploadPromise) return this.mergedUploadPromise
+    const username = this.username || 'admin'
+    this.mergedUploadPromise = (async () => {
+      try {
+        const cfg = await loadStudioUserConfig(username)
+        const sorted = [...wins].sort((a, b) => a.windowNumber - b.windowNumber)
+        for (const w of sorted) {
+          if (w.status === 'QUEUED') {
+            w.stage = 'Extracting clip...'
+            w.summaryText = 'Extracting clip for the merged upload...'
+          }
+        }
+        this.persistStateToDisk()
+        const clips: { windowNumber: number; clipPath: string }[] = []
+        for (const w of sorted) {
+          const task =
+            this.windowClipPromises.get(w.id) || (this.startWindowClipTask ? this.startWindowClipTask(w) : null)
+          const clip = task ? await task : null
+          if (!clip?.clipPath) throw new Error(`clip for Window #${w.windowNumber} not ready`)
+          clips.push({ windowNumber: w.windowNumber, clipPath: clip.clipPath })
+        }
+        if (this.stoppingAll) return null
+
+        const merged = await buildMergedWindowsVideo(this.scanId, clips, {
+          token: this.clipCancelToken ?? undefined,
+        })
+        const totalMin = (merged.totalSec / 60).toFixed(1)
+        const sizeMb = (merged.sizeBytes / (1024 * 1024)).toFixed(1)
+        this.appendCombinedLog({
+          workerId: 'SYS',
+          level: 'INFO',
+          step: 'merged video ready',
+          message: `Merged ${merged.entries.length} window clip(s) into 1 video (${totalMin} min, ${sizeMb} MB): ${merged.entries
+            .map((e) => `#${e.windowNumber}@${formatParallelTimecode(e.offsetSec)}`)
+            .join(' ')}`,
+        })
+        if (merged.totalSec > 15 * 60) {
+          this.appendCombinedLog({
+            workerId: 'SYS',
+            level: 'INFO',
+            step: 'merged video > 15 min',
+            message: `Merged video is ${totalMin} min — the YouTube channel must be verified for videos over 15 min (otherwise it falls back to per-window uploads).`,
+          })
+        }
+        for (const w of sorted) {
+          if (w.status === 'QUEUED') {
+            w.stage = 'uploading to YT (merged)'
+            w.summaryText = `Uploading the 1 merged video (${totalMin} min) to YouTube Studio...`
+          }
+        }
+        this.persistStateToDisk()
+
+        const releaseYt = await globalYtStudioUploadGate.acquire()
+        let up: { ytUrl: string; ytVideoId: string; reused: boolean }
+        try {
+          up = await globalYtStudioController.uploadWindowClip({
+            clipPath: merged.mergedPath,
+            scanId: this.scanId,
+            windowNumber: MERGED_WINDOW_NUMBER,
+            visibility: cfg.ytVisibility === 'private' ? 'private' : 'unlisted',
+            username,
+            onProgress: (stg) => {
+              for (const w of sorted) {
+                if (w.status === 'QUEUED') w.stage = `merged: ${stg}`
+              }
+              this.persistStateToDisk()
+            },
+          })
+        } finally {
+          releaseYt()
+        }
+
+        // A long video needs YouTube processing before AI Studio can read it: wait for SD ready.
+        try {
+          await globalYtStudioController.checkAndVerifyContentPage({
+            scanId: this.scanId,
+            expectedWindows: [
+              {
+                windowNumber: MERGED_WINDOW_NUMBER,
+                title: `cmt-${this.scanId.slice(0, 8)}-w${MERGED_WINDOW_NUMBER}`,
+                videoId: up.ytVideoId,
+              },
+            ],
+            waitForSdReady: true,
+            maxWaitMs: 20 * 60_000,
+            username,
+          })
+        } catch (cErr) {
+          this.appendCombinedLog({
+            workerId: 'SYS',
+            level: 'RETRY',
+            step: 'merged SD check warning',
+            message: `Merged video SD-ready check: ${cErr instanceof Error ? cErr.message : String(cErr)} (continuing)`,
+          })
+        }
+
+        const byWindow = new Map<number, { startSec: number; endSec: number }>()
+        for (const e of merged.entries) {
+          byWindow.set(e.windowNumber, { startSec: e.offsetSec, endSec: e.offsetSec + e.durationSec })
+        }
+        for (const w of sorted) {
+          w.ytUrl = up.ytUrl
+          w.ytVideoId = up.ytVideoId
+          w.ytVisibility = 'Unlisted'
+          w.ytUploadStatus = 'READY'
+          if (w.status === 'QUEUED') {
+            const r = byWindow.get(w.windowNumber)
+            w.stage = 'link ready'
+            w.summaryText = r
+              ? `Merged YT link ready (${up.ytUrl} · ${formatParallelTimecode(r.startSec)}–${formatParallelTimecode(r.endSec)})`
+              : `YT link ready (${up.ytUrl})`
+          }
+        }
+        this.appendCombinedLog({
+          workerId: 'SYS',
+          level: 'SUCCESS',
+          step: up.reused ? 'merged YT link reused' : 'merged YT uploaded',
+          message: `1 merged video for ${sorted.length} window(s) -> ${up.ytUrl}. Each window uses its own start/end in AI Studio.`,
+        })
+        this.persistStateToDisk()
+        return { ytUrl: up.ytUrl, ytVideoId: up.ytVideoId, byWindow }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (!this.stoppingAll) {
+          this.appendCombinedLog({
+            workerId: 'SYS',
+            level: 'RETRY',
+            step: 'merged upload failed -> per-window',
+            message: `Single merged upload failed (${msg.slice(0, 220)}) -> falling back to one upload per window.`,
+          })
+        }
+        return null
+      }
+    })()
+    return this.mergedUploadPromise
   }
 
   private retryRestartWatcherActive = false

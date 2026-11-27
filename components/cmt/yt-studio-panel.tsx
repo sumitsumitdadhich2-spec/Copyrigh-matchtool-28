@@ -92,6 +92,9 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
   const [autoDeleteAtEnd, setAutoDeleteAtEnd] = useState<boolean>(
     studio?.ytAutoDeleteAtEnd ?? true,
   )
+  const [mergedSingleUpload, setMergedSingleUpload] = useState<boolean>(
+    studio?.ytMergedSingleUpload ?? true,
+  )
   const [uploadConcurrency, setUploadConcurrency] = useState<number>(
     studio?.ytUploadConcurrency ?? 3,
   )
@@ -102,8 +105,9 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
     if (!studio) return
     setVisibility(studio.ytVisibility === 'private' ? 'private' : 'unlisted')
     setAutoDeleteAtEnd(studio.ytAutoDeleteAtEnd ?? true)
+    setMergedSingleUpload(studio.ytMergedSingleUpload ?? true)
     setUploadConcurrency(studio.ytUploadConcurrency || 3)
-  }, [studio?.ytVisibility, studio?.ytAutoDeleteAtEnd, studio?.ytUploadConcurrency])
+  }, [studio?.ytVisibility, studio?.ytAutoDeleteAtEnd, studio?.ytMergedSingleUpload, studio?.ytUploadConcurrency])
 
   // Poll / SSE stream for YouTube Studio live snapshot + current scan's parallel window upload state
   useEffect(() => {
@@ -210,6 +214,7 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
   async function handleSaveSettings(next: {
     ytVisibility?: 'unlisted' | 'private'
     ytAutoDeleteAtEnd?: boolean
+    ytMergedSingleUpload?: boolean
     ytUploadConcurrency?: number
   }) {
     await callYtControl(
@@ -217,6 +222,7 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
         action: 'yt_save_settings',
         ytVisibility: next.ytVisibility ?? visibility,
         ytAutoDeleteAtEnd: next.ytAutoDeleteAtEnd ?? autoDeleteAtEnd,
+        ytMergedSingleUpload: next.ytMergedSingleUpload ?? mergedSingleUpload,
         ytUploadConcurrency: next.ytUploadConcurrency ?? uploadConcurrency,
       },
       'save_settings',
@@ -472,6 +478,26 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
                 void handleSaveSettings({ ytAutoDeleteAtEnd: next })
               }}
               className="h-4 w-4 accent-rose-500 cursor-pointer"
+            />
+          </label>
+
+          <label className="flex items-center justify-between gap-2 text-xs text-zinc-200 cursor-pointer pt-1">
+            <div>
+              <span className="font-medium">Single merged upload (1 video for all windows)</span>
+              <p className="text-[10px] text-zinc-400">
+                Saari window clips jod kar sirf 1 video upload; har window AI Studio me apna start/end time
+                lagati hai. Merged upload fail ho to apne aap purana tareeka (har window alag upload).
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={mergedSingleUpload}
+              onChange={(e) => {
+                const next = e.target.checked
+                setMergedSingleUpload(next)
+                void handleSaveSettings({ ytMergedSingleUpload: next })
+              }}
+              className="h-4 w-4 accent-cyan-500 cursor-pointer"
             />
           </label>
 

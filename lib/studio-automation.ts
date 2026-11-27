@@ -65,7 +65,12 @@ import {
   extractHissa1And2EntriesFromResponse,
   formatParallelTimecode,
 } from './studio-window-planner'
-import { maxMovieEndSecInHissa2, shiftMovieTimestampsInHissa2 } from './studio-clip-offset'
+import {
+  maxMovieEndSecInHissa2,
+  movieRangesSecInHissa2,
+  shiftMovieTimestampsInHissa2,
+} from './studio-clip-offset'
+import { looksLikeMergedClock } from './studio-merged-upload'
 import { fmtTime } from './format'
 import { globalYtStudioController } from './yt-studio-automation'
 import {
@@ -6517,6 +6522,11 @@ export class StudioBrowserController {
     movieDriveFileName?: string | null
     movieLocalPath?: string | null
     movieYoutubeUrl?: string | null
+    /**
+     * Single merged upload: where this window sits inside the merged YouTube video. The movie
+     * chip's Start / End are set to this range instead of 0..clip length.
+     */
+    movieYoutubeRange?: { startSec: number; endSec: number } | null
     movieStartSec: number
     movieEndSec: number
     windowClip?: {
@@ -6556,6 +6566,7 @@ export class StudioBrowserController {
       movieDriveFileName,
       movieLocalPath,
       movieYoutubeUrl = null,
+      movieYoutubeRange = null,
       movieStartSec,
       movieEndSec,
       windowClip = null,
@@ -7159,8 +7170,13 @@ export class StudioBrowserController {
                     youtubeUrl: movieYoutubeUrl,
                     driveFileName: null,
                     localFilePath: windowClip?.clipPath || movieLocalPath,
-                    startSec: 0,
-                    endSec: windowClip ? windowClip.durationSec : movieEndSec - movieStartSec,
+                    // Merged upload: this window's part of the one merged video
+                    startSec: movieYoutubeRange ? movieYoutubeRange.startSec : 0,
+                    endSec: movieYoutubeRange
+                      ? movieYoutubeRange.endSec
+                      : windowClip
+                        ? windowClip.durationSec
+                        : movieEndSec - movieStartSec,
                     fps: 24,
                     scope,
                   })
@@ -8441,6 +8457,38 @@ export class StudioBrowserController {
           fetchedRawText = answerText
           let clipDurationExceeded = false
 
+          // Merged upload: if the model gave times on the merged video's clock (window offset +),
+          // bring them back to this clip's own clock first (0 = window start).
+          if (windowClip && movieYoutubeRange && answerText && !isThinkingOnlyText(answerText)) {
+            const ranges = movieRangesSecInHissa2(answerText)
+            const clipDur = movieYoutubeRange.endSec - movieYoutubeRange.startSec
+            const clockKey = String(scanId || '')
+            let onMergedClock = looksLikeMergedClock(ranges, movieYoutubeRange)
+            if (onMergedClock) {
+              mergedClockModeByScan.set(clockKey, 'merged')
+            } else if (
+              ranges.length > 0 &&
+              movieYoutubeRange.startSec > 5 &&
+              ranges.every((r) => r.end <= clipDur + 10) &&
+              ranges.some((r) => r.start < movieYoutubeRange.startSec - 5)
+            ) {
+              mergedClockModeByScan.set(clockKey, 'clip')
+            } else if (ranges.length > 0 && mergedClockModeByScan.get(clockKey) === 'merged') {
+              // Can't tell from this answer alone: use what earlier windows of this scan showed
+              onMergedClock = true
+            }
+            if (onMergedClock) {
+              answerText = shiftMovieTimestampsInHissa2(
+                answerText,
+                -Math.round(movieYoutubeRange.startSec * 24),
+              )
+              this.logStep(
+                'merged clock -> clip clock',
+                `${jobLabel}: movie times were on the merged video clock -> minus ${movieYoutubeRange.startSec.toFixed(3)}s`,
+                'info',
+              )
+            }
+          }
           if (windowClip && answerText && !isThinkingOnlyText(answerText)) {
             const maxMovieEnd = maxMovieEndSecInHissa2(answerText)
             if (maxMovieEnd > windowClip.durationSec + 10) {
@@ -9339,6 +9387,13 @@ export class StudioBrowserController {
     return { matches: finalMatches, offsetMode: effectiveMode }
   }
 }
+
+/**
+ * Merged upload: which clock the model uses for movie times when the chip has a Start/End
+ * inside the merged video ('merged' = merged video time, 'clip' = 0 at the window start).
+ * Learned per scan from answers that are clear, used for answers that are ambiguous.
+ */
+const mergedClockModeByScan = new Map<string, 'merged' | 'clip'>()
 
 const globalForStudio = globalThis as unknown as {
   __cmtStudioController?: StudioBrowserController

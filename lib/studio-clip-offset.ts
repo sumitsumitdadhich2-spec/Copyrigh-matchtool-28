@@ -105,6 +105,22 @@ export function maxMovieEndSecInHissa2(text: string): number {
   return maxEndSec
 }
 
+/** Every matched movie range (seconds) inside the HISSA 2 section of `text`. */
+export function movieRangesSecInHissa2(text: string): { start: number; end: number }[] {
+  const { hissa2 } = splitAtHissa2Section(text)
+  if (!hissa2) return []
+  const out: { start: number; end: number }[] = []
+  const movieRe =
+    /\bMovie[:\s]+((?:\d+:)?\d{1,2}:\d{1,2}(?:\.\d+)?)\s*(?:-|–|—|to)\s*((?:\d+:)?\d{1,2}:\d{1,2}(?:\.\d+)?)/gi
+  let m: RegExpExecArray | null
+  while ((m = movieRe.exec(hissa2)) !== null) {
+    const a = parseTsFlexibleToMs(m[1])
+    const b = parseTsFlexibleToMs(m[2])
+    if (a !== null && b !== null) out.push({ start: a / 1000, end: b / 1000 })
+  }
+  return out
+}
+
 /**
  * Shift clip-relative movie timestamps and movie frame numbers inside the HISSA 2 section
  * back to original-movie time:
@@ -156,14 +172,14 @@ export function shiftMovieTimestampsInHissa2(text: string, offsetFrames: number)
         const f1 = Number.parseInt(f1Str, 10)
         const f2 = Number.parseInt(f2Str, 10)
         if (Number.isFinite(f1) && Number.isFinite(f2)) {
-          const shiftedF1 = f1 + safeOffsetFrames
-          const shiftedF2 = f2 + safeOffsetFrames
+          const shiftedF1 = Math.max(0, f1 + safeOffsetFrames)
+          const shiftedF2 = Math.max(0, f2 + safeOffsetFrames)
           return `${moviePrefix}${shiftedA}${rangeSep}${shiftedB}${frameOpen}${shiftedF1}${frameSep}${shiftedF2}${frameClose}`
         }
       }
 
-      const computedF1 = Math.round(((msA + offsetMs) / 1000) * SCAN_FPS)
-      const computedF2 = Math.round(((msB + offsetMs) / 1000) * SCAN_FPS)
+      const computedF1 = Math.max(0, Math.round(((msA + offsetMs) / 1000) * SCAN_FPS))
+      const computedF2 = Math.max(0, Math.round(((msB + offsetMs) / 1000) * SCAN_FPS))
       return `${moviePrefix}${shiftedA}${rangeSep}${shiftedB} (${computedF1}-${computedF2} frames)`
     },
   )
