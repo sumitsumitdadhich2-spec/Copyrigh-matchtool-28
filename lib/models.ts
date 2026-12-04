@@ -17,6 +17,18 @@ export const CHUNK_MODEL_POOL: ModelSpec[] = [
 ]
 
 /**
+ * GEMINI MINUTE FINDER models (API keys, 20-min windows) — the chunk models plus
+ * gemini-3.7-flash and gemini-4-hydrogen, every one with the same limits as 3.8
+ * (5 RPM, 20 RPD, 250K TPM). More models per uploaded key = more daily quota per key
+ * before the finder has to upload to another key. Used ONLY by the minute finder.
+ */
+export const MINUTE_FINDER_MODEL_POOL: ModelSpec[] = [
+  ...CHUNK_MODEL_POOL,
+  { id: 'gemini-3.7-flash', rpm: 5, rpd: 20 },
+  { id: 'gemini-4-hydrogen', rpm: 5, rpd: 20 },
+]
+
+/**
  * MatchTool Chunk Scan Orchestrator Model Specs
  */
 export const ORCHESTRATOR_PRIMARY_MODEL: string = 'gemini-3.6-flash'
@@ -105,6 +117,7 @@ export function displayModelName(id: string): string {
  * UI model board and reports. */
 export const MODEL_POOL: ModelSpec[] = [
   ...CHUNK_MODEL_POOL,
+  ...MINUTE_FINDER_MODEL_POOL,
   ...VERIFY_MODEL_POOL,
   ...RESCAN_MODEL_POOL,
   ...RESCAN_BACKUP_POOL,

@@ -76,6 +76,7 @@ import { globalYtStudioController } from './yt-studio-automation'
 import {
   isAmbiguousOrInternalErrorText,
   isModelUnavailableOrHighDemandError,
+  isPerMinuteLimitText,
   isPermissionDeniedErrorText,
 } from './studio-error-classifier'
 import type { ChunkMatch } from './types'
@@ -5809,6 +5810,7 @@ export class StudioBrowserController {
   private isQuotaOrDailyLimitErrorText(text: string | null | undefined): boolean {
     if (!text) return false
     // Only a real quota message means "this model's quota is over" (not a per-minute rate limit / 429)
+    if (isPerMinuteLimitText(text)) return false
     return /(quota\s+exceeded|resource[_\s]+exhausted|you\s+have\s+exceeded\s+your\s+quota|exceeded\s+your\s+(?:current\s+)?quota|reached\s+(?:the|your)\s+daily\s+limits?|you(?:'ve|\s+have)?\s+reached\s+(?:the|your)\s+daily\s+limits?|daily\s+limits?\s+(?:of\s+tokens|reached|exceeded)|daily\s+quota|please\s+select\s+another\s+model)/i.test(
       text,
     )
@@ -5887,6 +5889,10 @@ export class StudioBrowserController {
       activeModelName: string
       continueCount: number
       reason: string
+      /** Seconds to wait before sending (default 10s, 20s, then 30s). */
+      waitSecOverride?: number
+      /** Called right before pressing Run (account cooldown / Run stagger gate). */
+      beforeSend?: () => Promise<void>
       scope?: { scanId?: string | null; username?: string | null }
       onLog?: (level: 'info' | 'warn' | 'error' | 'success', msg: string) => void
     },
@@ -5918,7 +5924,7 @@ export class StudioBrowserController {
       .catch(() => {})
 
     // Short wait (10s, 20s, then 30s max) so the model is free again; never a new chat.
-    const waitSec = Math.min(30, 10 * Math.max(1, continueCount))
+    const waitSec = params.waitSecOverride ?? Math.min(30, 10 * Math.max(1, continueCount))
     const waitMsg = `${jobLabel}: model not available (${reason.slice(0, 100)}) -> waiting ${waitSec}s, then sending "Continue" #${continueCount} in the SAME chat on ${activeModelName} (no new chat)`
     this.logStep('model unavailable -> continue same chat', waitMsg, 'warn')
     onLog?.('warn', waitMsg)
@@ -5928,6 +5934,7 @@ export class StudioBrowserController {
       await new Promise((r) => setTimeout(r, 1000))
     }
     await this.waitIfPausedOrThrowIfStopped(scope)
+    if (params.beforeSend) await params.beforeSend()
 
     const promptInput = await findFirstVisibleLocator(page, STUDIO_SELECTORS.promptInput, 8000)
     if (!promptInput) {
@@ -7464,6 +7471,10 @@ export class StudioBrowserController {
         let modelUnavailContinueCount = 0
         let modelUnavailContinueOnModel = 0
         const modelUnavailTriedModels: string[] = []
+        // 403 / 401 inside a chat: Continue in the same chat up to this many times in a row,
+        // only then the old hard reset / new chat path.
+        const MAX_SAME_CHAT_AUTH_ERRORS = 6
+        let sameChatAuthErrors = 0
         let internalErrorDetected = false
         let internalErrorContinueTriedInChat = false
         let quotaContinuePartialText: string | null = null
@@ -7488,7 +7499,7 @@ export class StudioBrowserController {
           }
         }
 
-        const onModelUnavailableSameChat = async (reason: string) => {
+        const onModelUnavailableSameChat = async (reason: string, opts?: { waitSec?: number }) => {
           await cancelStuckStopButtonIfVisible()
           if (modelUnavailContinueOnModel >= CONTINUES_PER_MODEL) {
             const prevModel = canonicalizeStudioModelName(activeModelName)
@@ -7541,14 +7552,55 @@ export class StudioBrowserController {
           }
           modelUnavailContinueOnModel += 1
           modelUnavailContinueCount += 1
+          // If the error came before the prompt left the composer, typing "Continue" would replace
+          // the prompt: press Run again instead (same chat, same prompt).
+          const promptStillInComposer = await this.checkPromptUnsubmittedInComposer(page, preRunTurnSnap.count).catch(
+            () => false,
+          )
+          if (promptStillInComposer) {
+            await this.markPageErrorBannersHandled(page)
+            const wSec = opts?.waitSec ?? (isPerMinuteLimitText(reason) ? 60 : 15)
+            this.logStep(
+              'error before submit -> press Run again',
+              `${jobLabel}: prompt is still in the composer (${reason.slice(0, 80)}) -> waiting ${wSec}s, then Run again in the SAME chat`,
+              'warn',
+            )
+            const until = Date.now() + wSec * 1000
+            while (Date.now() < until) {
+              await this.waitIfPausedOrThrowIfStopped(scope)
+              await new Promise((r) => setTimeout(r, 1000))
+            }
+            await globalStudioRunStaggerGate.acquireRunSlot(jobLabel, {
+              accountSlot: this.googleAccountSlot,
+              isAborted: () => this.isStopping(scope),
+            })
+            const rb = await findFirstVisibleLocator(page, STUDIO_SELECTORS.runButton, 4000)
+            if (rb) await rb.click().catch(() => {})
+            else await promptInput.press('Control+Enter').catch(() => {})
+          } else {
           await this.sendContinueAfterModelUnavailable(page, {
             jobLabel,
             activeModelName: `${activeModelName} (${modelUnavailContinueOnModel}/${CONTINUES_PER_MODEL} on this model)`,
             continueCount: modelUnavailContinueCount,
             reason,
+            // per-minute limit: wait a full minute before the next Continue
+            waitSecOverride: opts?.waitSec ?? (isPerMinuteLimitText(reason) ? 60 : undefined),
+            beforeSend: async () => {
+              updateExclusiveStudioModelLease(this.profileDirName, activeModelName)
+              await globalStudioRunStaggerGate.acquireRunSlot(jobLabel, {
+                accountSlot: this.googleAccountSlot,
+                isAborted: () => this.isStopping(scope),
+                onCooldown: (waitRemainingSec, cdReason) => {
+                  const cdMsg = `Account cooldown: waiting ${waitRemainingSec}s before sending Continue on ${jobLabel} (${cdReason})`
+                  this.logStep('account cooldown', cdMsg, 'warn')
+                  onLog?.('warn', `[${this.workerTag || this.profileDirName}] ${cdMsg}`)
+                },
+              })
+            },
             scope,
             onLog,
           })
+          }
           capturedRunError = null
           stopEverSeen = false
           stopGoneConsecutivePolls = 0
@@ -7818,6 +7870,36 @@ export class StudioBrowserController {
               this.logStep('ERROR [run] 403 PERMISSION_DENIED', exactErrLog, 'error')
               onLog?.('error', `${exactErrLog} on ${jobLabel}`)
 
+              // Same chat first: Continue (after the account cooldown) instead of a new chat
+              if (sameChatAuthErrors < MAX_SAME_CHAT_AUTH_ERRORS) {
+                sameChatAuthErrors += 1
+                this.reportStudioAccountError('403', jobLabel, onLog)
+                if (sameChatAuthErrors % 2 === 0 && movieYoutubeUrl) {
+                  const workerLabel = this.workerTag.replace(/^\[|\]$/g, '') || 'W00'
+                  await globalYtStudioController
+                    .enqueueMakeVideoUnlisted({
+                      scanId: scanId || undefined,
+                      windowNumber,
+                      youtubeUrl: movieYoutubeUrl,
+                      username,
+                      workerLabel,
+                      onLog: (qMsg) => {
+                        this.logStep('yt-unlisted-check', qMsg, 'info')
+                        onLog?.('info', qMsg)
+                      },
+                    })
+                    .catch(() => {})
+                }
+                this.logStep(
+                  '403 -> continue same chat',
+                  `${jobLabel}: 403 ${sameChatAuthErrors}/${MAX_SAME_CHAT_AUTH_ERRORS} in this chat -> Continue in the SAME chat (no new chat)`,
+                  'warn',
+                )
+                await onModelUnavailableSameChat(`403 permission denied: ${bodySnippet.slice(0, 80)}`, { waitSec: 15 })
+                continue
+              }
+              sameChatAuthErrors = 0
+
               permissionDeniedRetries += 1
               this.reportStudioAccountError('403', jobLabel, onLog)
 
@@ -8078,8 +8160,10 @@ export class StudioBrowserController {
                 break
               }
 
-              // Retry the window cleanly with the newly switched model in a fresh chat
-              quotaSwitchRetryNewChat = true
+              // The model is already switched in this chat: send Continue here, no new chat
+              modelUnavailContinueOnModel = 0
+              await onModelUnavailableSameChat(`quota over -> switched to ${activeModelName}`, { waitSec: 5 })
+              continue
               break
             }
 
@@ -8109,7 +8193,22 @@ export class StudioBrowserController {
                   maxInputTokens: effectiveMaxInputTokens,
                 }
               }
+              if (
+                isPermissionDeniedErrorText(errBannerText, capturedRunError?.status) &&
+                sameChatAuthErrors < MAX_SAME_CHAT_AUTH_ERRORS
+              ) {
+                sameChatAuthErrors += 1
+                this.reportStudioAccountError('403', jobLabel, onLog)
+                this.logStep(
+                  '403 -> continue same chat',
+                  `${jobLabel}: 403 banner ${sameChatAuthErrors}/${MAX_SAME_CHAT_AUTH_ERRORS} in this chat -> Continue in the SAME chat`,
+                  'warn',
+                )
+                await onModelUnavailableSameChat(`403 permission denied: ${errBannerText.slice(0, 80)}`, { waitSec: 15 })
+                continue
+              }
               if (isPermissionDeniedErrorText(errBannerText, capturedRunError?.status)) {
+                sameChatAuthErrors = 0
                 permissionDeniedRetries += 1
                 this.reportStudioAccountError('403', jobLabel, onLog)
                 const prevModel = activeModelName
@@ -8148,11 +8247,16 @@ export class StudioBrowserController {
               ) {
                 // 401 = the shared Google session was rejected (usually several workers using one account).
                 this.reportStudioAccountError('401', jobLabel, onLog)
+                if (sameChatAuthErrors < MAX_SAME_CHAT_AUTH_ERRORS) {
+                  sameChatAuthErrors += 1
+                  await onModelUnavailableSameChat(`401 authentication error: ${errBannerText.slice(0, 80)}`, { waitSec: 20 })
+                  continue
+                }
               }
               if (isAmbiguousOrInternalErrorText(errBannerText, capturedRunError?.status)) {
-                internalErrorDetected = true
-                transientBannerReason = `internal_error:${errBannerText.slice(0, 80)}`
-                break
+                // Internal error inside a running chat: Continue in the same chat (5 per model, then switch)
+                await onModelUnavailableSameChat(`internal error: ${errBannerText.slice(0, 80)}`)
+                continue
               }
               throw new Error(`AI Studio banner error: ${errBannerText.slice(0, 180)}${netDetail}`)
             }
@@ -8279,16 +8383,12 @@ export class StudioBrowserController {
                 ).slice(0, 120)
                 this.logStep(
                   'internal error detected',
-                  `${jobLabel} [${activeModelName}] (${ieReason}) -> hard refresh + new page`,
+                  `${jobLabel} [${activeModelName}] (${ieReason}) -> Continue in the same chat`,
                   'warn',
                 )
-                onLog?.(
-                  'warn',
-                  `${jobLabel}: internal error detected (${ieReason}) -> hard refresh + new page`,
-                )
-                internalErrorDetected = true
-                transientBannerReason = `internal_error:${ieReason.slice(0, 80)}`
-                break
+                onLog?.('warn', `${jobLabel}: internal error detected (${ieReason}) -> Continue in the same chat`)
+                await onModelUnavailableSameChat(`internal error: ${ieReason}`)
+                continue
               }
 
               const candidateText = await this.extractFinalAnswerWithoutThoughts(page)

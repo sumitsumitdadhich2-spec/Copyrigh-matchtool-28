@@ -10,7 +10,7 @@ import {
   minuteFinderReady,
   MINUTE_FINDER_MAX_SHORT_SEC,
 } from '@/lib/gemini-minute-finder'
-import { CHUNK_MODEL_POOL } from '@/lib/models'
+import { MINUTE_FINDER_MODEL_POOL } from '@/lib/models'
 
 export const runtime = 'nodejs'
 
@@ -28,7 +28,7 @@ export async function GET(_req: Request, ctx: { params: Promise<{ id: string }> 
   return NextResponse.json({
     mode,
     keyCount: keys.length,
-    models: CHUNK_MODEL_POOL.map((m) => m.id),
+    models: MINUTE_FINDER_MODEL_POOL.map((m) => m.id),
     maxShortSec: MINUTE_FINDER_MAX_SHORT_SEC,
     ready: minuteFinderReady(scan),
     running: isMinuteFinderRunning(id),

@@ -43,6 +43,10 @@ export interface YtContentVideoItem {
   isReady: boolean;
   isProcessingSd: boolean;
   hasClaim: boolean;
+  /** YouTube still checking / processing / uploading this video (visible row text). */
+  stillBusy?: boolean;
+  /** Short visible status text of the row (for logs). */
+  statusText?: string;
 }
 
 export interface YtContentProgressSummary {
@@ -3784,6 +3788,8 @@ export class YtStudioBrowserController {
             isReady: boolean;
             isProcessingSd: boolean;
             hasClaim: boolean;
+            stillBusy?: boolean;
+            statusText?: string;
           }> = [];
 
           for (const row of rows) {
@@ -3955,6 +3961,12 @@ export class YtStudioBrowserController {
               isReady: isReadyForGemini,
               isProcessingSd: !isReadyForGemini,
               hasClaim,
+              stillBusy:
+                isChecking ||
+                /\b(uploading|processing|checks?\s+in\s+progress)\b/i.test(
+                  `${rawVisText} ${restrictions} ${dateText} ${rowText}`
+                ),
+              statusText: [rawVisText, restrictions, dateText].filter(Boolean).join(' · ').slice(0, 160),
             });
           }
 

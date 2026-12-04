@@ -4549,28 +4549,71 @@ export class StudioParallelManager {
           releaseYt()
         }
 
-        // A long video needs YouTube processing before AI Studio can read it: wait for SD ready.
-        try {
-          await globalYtStudioController.checkAndVerifyContentPage({
-            scanId: this.scanId,
-            expectedWindows: [
-              {
-                windowNumber: MERGED_WINDOW_NUMBER,
-                title: `cmt-${this.scanId.slice(0, 8)}-w${MERGED_WINDOW_NUMBER}`,
-                videoId: up.ytVideoId,
-              },
-            ],
-            waitForSdReady: true,
-            maxWaitMs: 20 * 60_000,
-            username,
-          })
-        } catch (cErr) {
-          this.appendCombinedLog({
-            workerId: 'SYS',
-            level: 'RETRY',
-            step: 'merged SD check warning',
-            message: `Merged video SD-ready check: ${cErr instanceof Error ? cErr.message : String(cErr)} (continuing)`,
-          })
+        // Wait until YouTube has finished with the video before any window starts (otherwise AI
+        // Studio says "Token count failed"): any state is OK (Unlisted, Blocked, partly blocked)
+        // EXCEPT Draft / Private (those are switched to Unlisted) and still checking/processing.
+        {
+          const mergedTitle = `cmt-${this.scanId.slice(0, 8)}-w${MERGED_WINDOW_NUMBER}`
+          const waitDeadline = Date.now() + 90 * 60_000
+          let lastStatus = ''
+          for (let chk = 1; ; chk++) {
+            if (this.stoppingAll) return null
+            let statusLine = 'not on the Content page yet'
+            let ready = false
+            try {
+              const sum = await globalYtStudioController.checkAndVerifyContentPage({
+                scanId: this.scanId,
+                expectedWindows: [{ windowNumber: MERGED_WINDOW_NUMBER, title: mergedTitle, videoId: up.ytVideoId }],
+                waitForSdReady: false,
+                username,
+              })
+              const it = sum.items.find((x) => x.videoId === up.ytVideoId)
+              if (it) {
+                statusLine = `${it.visibility}${it.statusText ? ` · ${it.statusText}` : ''}`
+                ready =
+                  !/\b(draft|private|checking|processing)\b/i.test(it.visibility) &&
+                  !it.stillBusy &&
+                  !it.isProcessingSd
+              }
+            } catch (cErr) {
+              statusLine = `Content page check failed: ${cErr instanceof Error ? cErr.message.slice(0, 120) : String(cErr)}`
+            }
+            if (ready) {
+              this.appendCombinedLog({
+                workerId: 'SYS',
+                level: 'SUCCESS',
+                step: 'merged video ready on YT',
+                message: `YouTube checks/processing done (${statusLine}) after check #${chk} -> windows can start`,
+              })
+              break
+            }
+            if (Date.now() > waitDeadline) {
+              this.appendCombinedLog({
+                workerId: 'SYS',
+                level: 'RETRY',
+                step: 'merged video still busy',
+                message: `YouTube still not done after 90 min (${statusLine}) -> starting windows anyway`,
+              })
+              break
+            }
+            if (statusLine !== lastStatus || chk % 5 === 1) {
+              this.appendCombinedLog({
+                workerId: 'SYS',
+                level: 'INFO',
+                step: 'waiting YT checks',
+                message: `Merged video not ready yet (check #${chk}): ${statusLine} — windows wait (Draft/Private -> Unlisted is done automatically)`,
+              })
+              lastStatus = statusLine
+            }
+            for (const w of sorted) {
+              if (w.status === 'QUEUED') {
+                w.stage = 'waiting YT checks'
+                w.summaryText = `Merged video uploaded — waiting for YouTube checks/processing (${statusLine.slice(0, 80)})`
+              }
+            }
+            this.persistStateToDisk()
+            await new Promise((r) => setTimeout(r, 30_000))
+          }
         }
 
         const byWindow = new Map<number, { startSec: number; endSec: number }>()

@@ -30,6 +30,17 @@ export function clampStudioConcurrency(
 }
 
 /**
+ * Per-minute rate limit ("Quota exceeded: you have reached the limit of requests per minute").
+ * Clears by itself in about a minute: it is NOT the model's daily quota.
+ */
+export function isPerMinuteLimitText(text?: string | null): boolean {
+  const s = (text || '').trim()
+  if (!s) return false
+  if (/\b(per\s+day|daily)\b/i.test(s)) return false
+  return /(requests?\s+per\s+minute|tokens?\s+per\s+minute|per[-\s]minute\s+(?:limit|quota)|\bRPM\b|\bTPM\b|rate\s+limit)/i.test(s)
+}
+
+/**
  * Detect temporary model-unavailable / high-demand / HTTP 503 errors where
  * switching to another model in the fallback chain (e.g. Argon <-> Gemini 3.8 Flash)
  * recovers much faster than retrying the same overloaded model.
@@ -41,6 +52,7 @@ export function isModelUnavailableOrHighDemandError(
   if (httpStatus === 503) return true
   const s = (text || '').trim()
   if (!s) return false
+  if (isPerMinuteLimitText(s)) return true
   return /(model\s+isn['’]t\s+available\s+right\s+now|model\s+is\s+(?:not|currently)\s+available|please\s+wait\s+a\s+minute\s+and\s+try\s+again|currently\s+experiencing\s+high\s+demand|experiencing\s+high\s+demand|service\s+is\s+(?:currently\s+)?unavailable|temporarily\s+unavailable|model\s+is\s+overloaded|overloaded\.?\s*please\s+try\s+again|\bUNAVAILABLE\b|\[14,\s*"This\s+model\s+is\s+currently)/i.test(
     s,
   )

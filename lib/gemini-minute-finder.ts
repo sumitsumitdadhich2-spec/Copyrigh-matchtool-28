@@ -6,7 +6,7 @@ import type { GoogleGenAI } from '@google/genai'
 import { getScan, saveScan, addLog, scanMediaDir, listScans, apiKeyHash, getModelUsage, incrementModelUsage, setModelExhausted, checkDailyReset, geminiUsageDay } from './store'
 import { ensureLocalMedia, localMediaPath, findAndReusePrescanMovie, findReusableGeminiMovieUpload } from './media'
 import { preparePrescanMovieCopy, buildBackupClip, sanitizeVideoMute, PRESCAN_MAX_BYTES } from './ffmpeg'
-import { CHUNK_MODEL_POOL, MODEL_MIN_INTERVAL_MS, type ModelSpec } from './models'
+import { MINUTE_FINDER_MODEL_POOL, MODEL_MIN_INTERVAL_MS, type ModelSpec } from './models'
 import {
   getClient,
   uploadVideo,
@@ -62,9 +62,10 @@ import type {
 //
 //   [1] preparing  — ffmpeg upload-copy of the TRIMMED movie (≤ 1.9 GB)
 //   [2] uploading  — short + movie copy → Gemini Files API, ONCE PER API KEY
-//   [3] scanning   — fixed 20-minute windows; lanes = every key × the three
-//                    chunk models (gemini-3.6-flash / gemini-3.7-flash /
-//                    gemini-3.8-flash); 1 request / minute / lane (TPM 250K);
+//   [3] scanning   — fixed 20-minute windows; lanes = every key × the minute
+//                    finder models (gemini-3.6-flash / gemini-3.8-flash /
+//                    gemini-3.7-flash / gemini-4-hydrogen, all 3.8 limits);
+//                    1 request / minute / lane (TPM 250K);
 //                    shared window queue
 //   [3b] backup    — SECOND PASS: short parts that NO window matched (neither
 //                    MATCH nor POSSIBLE) are cut, concatenated (1 s black between
@@ -86,8 +87,12 @@ export const MINUTE_FINDER_WINDOW_SEC = 1200
 export const MINUTE_FINDER_MAX_SHORT_SEC = 180
 /** Gemini files live 48 h — reuse uploads for 47 h. */
 const UPLOAD_TTL_MS = 47 * 60 * 60 * 1000
-/** Strict attempt cap of 20 per window: allows resilient retries for temporary spikes while covering the whole movie. */
-const MAX_WINDOW_ATTEMPTS = 20
+/**
+ * No attempt cap per 20-min window: a window is retried (on any lane / key with quota) until it
+ * succeeds. Only a policy block that repeats after its one retry fails a window; when every
+ * lane of every key is out of quota the run ends as before.
+ */
+const MAX_WINDOW_ATTEMPTS = Number.POSITIVE_INFINITY
 /** How long to wait for movie chunking to finish before the chunk scan can start. */
 const CHUNKING_WAIT_MS = 45 * 60_000
 /** BACKUP pass: every gap is padded on both sides (short-side timestamps are ±2 s approx). */
@@ -379,7 +384,7 @@ export function startGeminiMinuteFinder(
   log(
     scanId,
     'info',
-    `Gemini Minute Finder ${mode === 'start' ? 'start' : mode} [Ticket #${alloc.chunkTicket} · Slot ${alloc.keySlot} — Keys ${alloc.keyPair[0]} & ${alloc.keyPair[1]}]: movie copy → upload (per key) → 20-min windows @ 10fps/1fps (${CHUNK_MODEL_POOL.map((m) => m.id).join(' + ')}) → backup pass for missing parts (high fps) → minute list → chunk scan`,
+    `Gemini Minute Finder ${mode === 'start' ? 'start' : mode} [Ticket #${alloc.chunkTicket} · Slot ${alloc.keySlot} — Keys ${alloc.keyPair[0]} & ${alloc.keyPair[1]}]: movie copy → upload (per key) → 20-min windows @ 10fps/1fps (${MINUTE_FINDER_MODEL_POOL.map((m) => m.id).join(' + ')}) → backup pass for missing parts (high fps) → minute list → chunk scan`,
   )
 
   void run(scanId, ctrl, userApiKeys, user, mode)
@@ -715,10 +720,10 @@ async function run(
   const buildCandidatesSnapshot = () =>
     apiKeys.map((k, i) => {
       const keyId = apiKeyHash(k)
-      const availableLanes = CHUNK_MODEL_POOL.filter(
+      const availableLanes = MINUTE_FINDER_MODEL_POOL.filter(
         (m) => !globalGeminiCoordinator.isModelExhausted(k, m.id, m.rpd),
       )
-      const totalRemaining = CHUNK_MODEL_POOL.reduce(
+      const totalRemaining = MINUTE_FINDER_MODEL_POOL.reduce(
         (sum, m) =>
           sum +
           (globalGeminiCoordinator.isModelExhausted(k, m.id, m.rpd)
@@ -787,7 +792,7 @@ async function run(
     lanesByKey.push(k)
 
     const keyLanes: Lane[] = []
-    for (const m of CHUNK_MODEL_POOL) {
+    for (const m of MINUTE_FINDER_MODEL_POOL) {
       const label = `key ${k.keyIdx} · ${m.id}`
       if (globalGeminiCoordinator.isModelExhausted(k.apiKey, m.id, m.rpd)) {
         continue
@@ -1494,8 +1499,10 @@ async function laneWorker(
         const used = getModelUsage(lane.model.id, lane.apiKey)
         const hasShortRetry = typeof googleDelayMs === 'number' && googleDelayMs > 0 && googleDelayMs <= 120_000
 
-        // Only mark dead if genuinely exhausted without a short retry delay from Google
-        if (e.kind === 'rpd' && used >= lane.model.rpd && !hasShortRetry) {
+        // Google says the DAILY quota of this model on this key is used up (no short retry delay):
+        // trust it even when our own counter is lower (requests made elsewhere also count).
+        // Otherwise the lane would retry forever and never move on to another key.
+        if (e.kind === 'rpd' && !hasShortRetry) {
           globalGeminiCoordinator.reportExhausted(lane.apiKey, lane.model.id, 0, lane.model.rpd)
           setModelExhausted(lane.model.id, lane.apiKey, lane.model.rpd)
           lane.dead = true
@@ -1523,6 +1530,12 @@ async function laneWorker(
           log(id, 'error', `Key ${lane.keyIdx}: re-upload failed: ${upErr instanceof Error ? upErr.message : String(upErr)}`)
           lane.dead = true
         }
+      } else if (e.kind === 'unavailable') {
+        // This model id does not exist / is not offered on this key: drop just this lane.
+        lane.dead = true
+        w.status = 'pending'
+        queue.push(idx)
+        log(id, 'warn', `${lane.label}: model not available on this key (${e.message.slice(0, 100)}) — lane removed, ${tag.toLowerCase()} #${w.index} re-queued`)
       } else if ((w.attempts || 0) >= MAX_WINDOW_ATTEMPTS || (e.kind === 'policy_blocked' && w.policyRetried)) {
         w.status = 'failed'
         w.error = e.message.slice(0, 200)
@@ -1721,7 +1734,7 @@ async function runBackupPass(
       try {
         await ensureUploads(id, ctrl, nextCand.keyId, nextCand.keyIdx, nextCand.ai, env.shortFile, env.copyPath)
         lanesByKey.push(nextCand)
-        for (const m of CHUNK_MODEL_POOL) {
+        for (const m of MINUTE_FINDER_MODEL_POOL) {
           if (globalGeminiCoordinator.isModelExhausted(nextCand.apiKey, m.id, m.rpd)) continue
           lanes.push({ ...nextCand, model: m, label: `key ${nextCand.keyIdx} · ${m.id}`, dead: false })
         }
@@ -1829,7 +1842,7 @@ async function runBackupPass(
           await ensureClipUpload(id, ctrl, nextCand.keyId, nextCand.keyIdx, nextCand.ai)
           if (!ctrl.stopping) {
             lanesByKey.push(nextCand)
-            for (const m of CHUNK_MODEL_POOL) {
+            for (const m of MINUTE_FINDER_MODEL_POOL) {
               if (globalGeminiCoordinator.isModelExhausted(nextCand.apiKey, m.id, m.rpd)) continue
               const newLane: Lane = {
                 ...nextCand,
