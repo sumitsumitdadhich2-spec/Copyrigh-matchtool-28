@@ -1475,7 +1475,7 @@ export class YtStudioBrowserController {
     const { scanId, windowNumber, clipPath, title, username, ignoreVideoIds } = params;
     const scanPrefixLower = (scanId ? scanId.slice(0, 8) : '').toLowerCase();
     const clipBase = path.basename(clipPath).replace(/\.[^.]+$/, '').toLowerCase();
-    const summary = await this.checkAndVerifyContentPage({
+    const summary = await this.checkAndVerifyContentPageUnlocked({
       scanId,
       expectedWindows: [{ windowNumber, clipPath, title }],
       waitForSdReady: false,
@@ -3633,7 +3633,7 @@ export class YtStudioBrowserController {
           });
 
           // Refresh Content table state after conversion so progress summary stays accurate
-          await this.checkAndVerifyContentPage({
+          await this.checkAndVerifyContentPageUnlocked({
             scanId,
             expectedWindows:
               windowNumber !== undefined
@@ -3665,7 +3665,24 @@ export class YtStudioBrowserController {
    * inspect all uploaded video rows (`ytcp-video-row`), sync their `https://youtu.be/<id>` links to clip sidecars,
    * and optionally wait until SD processing finishes (`Unlisted`) while reporting live progress.
    */
+  /**
+   * Content page check for callers OUTSIDE the YouTube Studio page lock. It takes the same lock as
+   * uploads / Unlisted fixes / Delete forever, so a check (which navigates the page and closes
+   * dialogs) never runs in the middle of another scan's upload.
+   */
   async checkAndVerifyContentPage(opts?: {
+    scanId?: string;
+    expectedWindows?: Array<{ windowNumber: number; clipPath?: string; title?: string; videoId?: string }>;
+    waitForSdReady?: boolean;
+    maxWaitMs?: number;
+    username?: string;
+    onProgress?: (summary: YtContentProgressSummary) => void;
+  }): Promise<YtContentProgressSummary> {
+    return this.withLock(() => this.checkAndVerifyContentPageUnlocked(opts));
+  }
+
+  /** Same as checkAndVerifyContentPage, for code that already holds the page lock. */
+  private async checkAndVerifyContentPageUnlocked(opts?: {
     scanId?: string;
     expectedWindows?: Array<{ windowNumber: number; clipPath?: string; title?: string; videoId?: string }>;
     waitForSdReady?: boolean;
@@ -4325,8 +4342,23 @@ export class YtStudioBrowserController {
     return this.contentProgress!;
   }
 
-  async deleteAllChannelVideos(username = 'admin'): Promise<{ deletedBatches: number; message: string }> {
+  async deleteAllChannelVideos(
+    username = 'admin',
+    opts?: {
+      /**
+       * Checked INSIDE the page lock, right before anything is deleted. A non-empty reason skips
+       * the delete (e.g. the next ticket already uploaded its video and is waiting to scan it).
+       */
+      skipIf?: () => string | null;
+    },
+  ): Promise<{ deletedBatches: number; message: string; skipped?: boolean }> {
     return this.withLock(async () => {
+      const skipReason = opts?.skipIf?.() || null;
+      if (skipReason) {
+        const msg = `Delete forever skipped: ${skipReason}`;
+        this.log('cleanup skipped', msg, 'info');
+        return { deletedBatches: 0, message: msg, skipped: true };
+      }
       this.status = 'deleting';
       const page = await this.ensurePage(username);
 

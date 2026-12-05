@@ -497,6 +497,39 @@ export function saveClipYtSidecar(
   }
 }
 
+/**
+ * When YouTube finished checks/processing for the video in this clip's sidecar (merged upload).
+ * Stored with the video id so a re-upload (new id) never reuses an old time.
+ */
+export function saveClipYtReadyAt(clipPath: string, ytVideoId: string, readyAt: number): void {
+  const sidecarPath = getWindowClipSidecarPath(clipPath)
+  if (!fs.existsSync(sidecarPath)) return
+  try {
+    const existing = JSON.parse(fs.readFileSync(sidecarPath, 'utf8')) as Record<string, unknown>
+    if (existing.ytVideoId !== ytVideoId) return
+    if (existing.ytReadyVideoId === ytVideoId && typeof existing.ytReadyAt === 'number') return
+    existing.ytReadyAt = readyAt
+    existing.ytReadyVideoId = ytVideoId
+    const tmpPath = `${sidecarPath}.tmp`
+    fs.writeFileSync(tmpPath, JSON.stringify(existing, null, 2), 'utf8')
+    fs.renameSync(tmpPath, sidecarPath)
+  } catch {
+    /* ignore */
+  }
+}
+
+export function readClipYtReadyAt(clipPath: string, ytVideoId: string): number | null {
+  const sidecarPath = getWindowClipSidecarPath(clipPath)
+  try {
+    if (!fs.existsSync(sidecarPath)) return null
+    const raw = JSON.parse(fs.readFileSync(sidecarPath, 'utf8')) as Record<string, unknown>
+    if (raw.ytDeleted || raw.ytReadyVideoId !== ytVideoId) return null
+    return typeof raw.ytReadyAt === 'number' && raw.ytReadyAt > 0 ? raw.ytReadyAt : null
+  } catch {
+    return null
+  }
+}
+
 export function markClipYtDeleted(clipPathOrScanId: string, windowNumber?: number): void {
   const sidecarPath = resolveClipSidecarPath(clipPathOrScanId, windowNumber)
   if (!sidecarPath || !fs.existsSync(sidecarPath)) return

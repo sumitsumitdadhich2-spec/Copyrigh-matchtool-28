@@ -26,7 +26,9 @@ import {
   cleanStaleWindowClipPartials,
   ensureWindowClip,
   markClipYtDeleted,
+  readClipYtReadyAt,
   readClipYtSidecar,
+  saveClipYtReadyAt,
   type WindowClipResult,
 } from './studio-window-clips'
 import {
@@ -98,6 +100,7 @@ import {
   ensureScanChunkTicket,
   globalChunkScanCoordinator,
   reactivateScanTicket,
+  registerChunkQueueWaitHook,
   registerParallelWindowCompletionChecker,
   releaseScanKeyPair,
   skipScanTicket,
@@ -125,6 +128,25 @@ export type ParallelWindowStatus =
   | 'SKIPPED'
 
 export type ParallelLogLevel = 'INFO' | 'SUCCESS' | 'RETRY' | '403' | 'ERROR' | 'STOPPED'
+
+/**
+ * Merged upload: after YouTube finished checks/processing, wait this long before AI Studio uses
+ * the video (right after "ready" AI Studio still often says "Token count failed").
+ */
+const MERGED_YT_SETTLE_MS = 40 * 60_000
+
+/** A window in one of these states is being worked on by a worker lane. */
+const IN_FLIGHT_WINDOW_STATUSES = new Set<ParallelWindowStatus>([
+  'ASSIGNED',
+  'WAITING_FOR_WORKER',
+  'WAITING_FOR_UPLOAD_GATE',
+  'WAITING_FOR_RAM',
+  'SETUP',
+  'RUNNING',
+  'VALIDATING',
+  'RETRYING',
+  '403_WAIT',
+])
 
 export interface ParallelCombinedLogEntry {
   seq: number
@@ -1129,6 +1151,15 @@ export class StudioParallelManager {
     ytVideoId: string
     byWindow: Map<number, { startSec: number; endSec: number }>
   } | null> | null = null
+  /** True while this run's merged video is being cut / joined / uploaded (queued tickets wait). */
+  private mergedPrepBusy = false
+  /** Bumped whenever a new run resets the merged upload state. */
+  private mergedGen = 0
+  /**
+   * Token-count probe for the merged video: one window tests it first, the others wait until its
+   * token count works (AI Studio says "Token count failed" while it cannot read the video yet).
+   */
+  private mergedTokenGate: { videoId: string; open: boolean; proberWindowId: string | null } | null = null
   private clipsReady = 0
   private clipsTotal = 0
   private clipsExtracting = false
@@ -2374,6 +2405,8 @@ export class StudioParallelManager {
           this.windowClipPromises.clear()
           if (this.windowYtUploadPromises) this.windowYtUploadPromises.clear()
           this.mergedUploadPromise = null
+          this.mergedTokenGate = null
+          this.mergedGen += 1
           this.clipExtractWaitQueue = []
           this.clipExtractActiveCount = 0
           cleanStaleWindowClipPartials(this.scanId)
@@ -2496,6 +2529,20 @@ export class StudioParallelManager {
             error: null,
           }))
         }
+        // A YouTube pre-upload of this scan (started while it waited for its ticket) uses the
+        // same clip / merged files: let it finish cutting / uploading before the run cleans and
+        // cuts clips, then reuse its upload.
+        await takeOverMergedAhead(
+          this.scanId,
+          () => this.stoppingAll,
+          () =>
+            this.appendCombinedLog({
+              workerId: 'SYS',
+              level: 'INFO',
+              step: 'waiting YT pre-upload',
+              message: 'This scan\'s merged video is still being cut/uploaded ahead of its turn -> waiting for that (no double upload)',
+            }),
+        )
         finalizeMediaAndLaunchWorkers({
           scanId: this.scanId,
           shortPath: shortReady.localPath,
@@ -3027,11 +3074,30 @@ export class StudioParallelManager {
       // 1. Acquire strict ticket lock in globalChunkScanCoordinator before launching any Chrome worker
       if (this.scanId && this.scanId !== 'default') {
         let loggedTicketWait = false
+        let aheadUploadKicked = false
         releaseChunkLock = await globalChunkScanCoordinator.acquireChunkScanLock({
           scanId: this.scanId,
           scanTitle: this.scanName || this.scanId,
           onWait: (msg, pos, ticket) => {
             this.waitingForWorkerSlots = true
+            if (!aheadUploadKicked && this.usingOriginalMovieClips && !this.stoppingAll) {
+              aheadUploadKicked = true
+              void (async () => {
+                const aheadCfg = await loadStudioUserConfig(this.username || 'admin').catch(() => null)
+                if (!aheadCfg || aheadCfg.ytMergedSingleUpload === false || this.stoppingAll) return
+                const aheadWins = this.windows
+                  .filter((w) => w.status === 'QUEUED' && !this.stoppedWindowIds.has(w.id))
+                  .sort((a, b) => a.priorityRank - b.priorityRank || a.windowNumber - b.windowNumber)
+                if (aheadWins.length === 0) return
+                this.appendCombinedLog({
+                  workerId: 'SYS',
+                  level: 'INFO',
+                  step: 'YT pre-upload start',
+                  message: `Waiting for Ticket #${ticket}'s turn -> uploading the merged video now, so the YouTube checks and the settle time are done when the turn comes`,
+                })
+                void this.ensureMergedUpload(aheadWins, { aheadOfTicket: true })
+              })()
+            }
             for (const w of this.windows) {
               if (w.status === 'QUEUED') {
                 w.stage = msg
@@ -3393,29 +3459,46 @@ export class StudioParallelManager {
           allWindowsCompleted &&
           !isAnyOtherParallelScanActive(this.scanId)
         ) {
-          this.appendCombinedLog({
-            workerId: 'SYS',
-            level: 'INFO',
-            step: 'YT cleanup start',
-            message: `All ${doneCount}/${this.windows.length} parallel windows completed — running automatic YouTube Studio Delete forever...`,
-          })
-          const delRes = await globalYtStudioController.deleteAllChannelVideos(
-            this.username || 'admin',
-          )
-          markClipYtDeleted(this.scanId, MERGED_WINDOW_NUMBER)
-          this.mergedUploadPromise = null
-          for (const w of this.windows) {
-            markClipYtDeleted(this.scanId, w.windowNumber)
-            w.ytUrl = null
-            w.ytVideoId = null
-            w.ytVisibility = null
+          // "Delete forever" removes EVERY video on the channel: skip it while a queued ticket
+          // already uploaded its merged video (the last ticket's cleanup removes all of them).
+          const keepReason = otherScanKeepingYtVideo(this.scanId)
+          const delRes = keepReason
+            ? { deletedBatches: 0, message: `Delete forever skipped: ${keepReason}`, skipped: true }
+            : await (async () => {
+                this.appendCombinedLog({
+                  workerId: 'SYS',
+                  level: 'INFO',
+                  step: 'YT cleanup start',
+                  message: `All ${doneCount}/${this.windows.length} parallel windows completed — running automatic YouTube Studio Delete forever...`,
+                })
+                return globalYtStudioController.deleteAllChannelVideos(this.username || 'admin', {
+                  skipIf: () => otherScanKeepingYtVideo(this.scanId),
+                })
+              })()
+          if (delRes.skipped) {
+            this.appendCombinedLog({
+              workerId: 'SYS',
+              level: 'INFO',
+              step: 'YT cleanup skipped',
+              message: `${delRes.message} — this scan's videos stay on YouTube; the next completed scan's cleanup deletes them`,
+            })
+          } else {
+            markClipYtDeleted(this.scanId, MERGED_WINDOW_NUMBER)
+            this.mergedUploadPromise = null
+            this.mergedTokenGate = null
+            for (const w of this.windows) {
+              markClipYtDeleted(this.scanId, w.windowNumber)
+              w.ytUrl = null
+              w.ytVideoId = null
+              w.ytVisibility = null
+            }
+            this.appendCombinedLog({
+              workerId: 'SYS',
+              level: 'SUCCESS',
+              step: 'YT cleanup done',
+              message: delRes.message,
+            })
           }
-          this.appendCombinedLog({
-            workerId: 'SYS',
-            level: 'SUCCESS',
-            step: 'YT cleanup done',
-            message: delRes.message,
-          })
         }
       } catch (cleanupErr: unknown) {
         const cMsg = cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)
@@ -3427,6 +3510,7 @@ export class StudioParallelManager {
         })
       }
 
+      markScanKeepsYtVideo(this.scanId, false)
       this.active = false
       this.starting = false
       this.waitingForWorkerSlots = false
@@ -4014,6 +4098,7 @@ export class StudioParallelManager {
       const shortYoutubeUrl = latestScanRecord?.shortYoutubeUrl || null
       let movieYoutubeUrl: string | null = latestScanRecord?.movieYoutubeUrl || null
       let movieYoutubeRange: { startSec: number; endSec: number } | null = null
+      let isMergedTokenProbe = false
 
       // Single merged upload: this window's part of the one merged video
       if (windowClip && this.usingOriginalMovieClips && cfg.ytMergedSingleUpload !== false && this.mergedUploadPromise) {
@@ -4025,6 +4110,9 @@ export class StudioParallelManager {
           win.stage = 'link ready'
           win.summaryText = `Merged YT link (${formatParallelTimecode(r.startSec)}–${formatParallelTimecode(r.endSec)})`
           this.persistStateToDisk()
+          // One window tests the merged video's token count first; the others wait for it.
+          isMergedTokenProbe =
+            (await this.waitForMergedTokenGate(win, workerId, windowRangeStr)) === 'probe'
         }
       }
 
@@ -4112,6 +4200,25 @@ export class StudioParallelManager {
         parallelMode: true,
         maxAttempts: 20,
         measuredTokenRate: this.measuredTokenRate ?? cfg.studioMeasuredTokenRate ?? null,
+        tokenProbe: isMergedTokenProbe
+          ? {
+              onTokensSettled: (tokens) => this.openMergedTokenGate(win, workerId, windowRangeStr, tokens),
+              onTokenCountFailed: (failCount, waitMin) => {
+                win.stage = `token probe failed #${failCount} — retry in ${waitMin} min`
+                win.summaryText = `AI Studio cannot read the merged video yet ("Token count failed") — waiting ${waitMin} min, then hard refresh and test again`
+                this.appendCombinedLog({
+                  workerId,
+                  windowId: win.id,
+                  windowNumber: win.windowNumber,
+                  windowRange: windowRangeStr,
+                  level: 'RETRY',
+                  step: 'token probe failed',
+                  message: `Window #${win.windowNumber}: "Token count failed" on the merged video (test #${failCount}) -> other windows keep waiting; ${waitMin} min wait, hard refresh, test again`,
+                })
+                this.persistStateToDisk()
+              },
+            }
+          : null,
         onLog: (level, msg) => {
           this.onLogCallback?.(level, `[${workerId}]${shortScanTag} ${msg}`)
         },
@@ -4473,14 +4580,29 @@ export class StudioParallelManager {
   }
 
   /**
-   * Build + upload ONE merged video for the given windows (once per run, shared by all workers).
-   * Resolves null on any failure so callers fall back to per-window uploads.
+   * Build + upload ONE merged video for the given windows (once per run, shared by all workers),
+   * wait until YouTube finished checks/processing, then wait the settle time (40 min after
+   * "ready") before any window uses it. Resolves null on stop or failure; on failure callers
+   * fall back to per-window uploads.
+   * aheadOfTicket: called while this scan still waits for its ticket — lets the running scan's
+   * own upload go first and polls YouTube less often.
    */
-  private ensureMergedUpload(wins: ParallelWindowState[]) {
+  private ensureMergedUpload(wins: ParallelWindowState[], opts?: { aheadOfTicket?: boolean }) {
     if (this.mergedUploadPromise) return this.mergedUploadPromise
     const username = this.username || 'admin'
+    const aheadOfTicket = Boolean(opts?.aheadOfTicket)
+    // A new Start resets the merged state: an older promise still running must not touch it.
+    const gen = this.mergedGen
+    const dead = () => this.stoppingAll || gen !== this.mergedGen
     this.mergedUploadPromise = (async () => {
+      this.mergedPrepBusy = !aheadOfTicket
+      markScanKeepsYtVideo(this.scanId, true)
       try {
+        // A pre-upload started for this scan while it waited for its ticket: let it finish its
+        // cut / join / upload first (same files), then continue from its result.
+        await takeOverMergedAhead(this.scanId, () => dead())
+        if (dead()) return null
+
         const cfg = await loadStudioUserConfig(username)
         const sorted = [...wins].sort((a, b) => a.windowNumber - b.windowNumber)
         for (const w of sorted) {
@@ -4498,7 +4620,15 @@ export class StudioParallelManager {
           if (!clip?.clipPath) throw new Error(`clip for Window #${w.windowNumber} not ready`)
           clips.push({ windowNumber: w.windowNumber, clipPath: clip.clipPath })
         }
-        if (this.stoppingAll) return null
+        if (dead()) return null
+
+        if (aheadOfTicket) {
+          // The scan that is scanning now uploads first.
+          while (!dead() && !this.mergedPrepBusy && otherScanPreparingMergedUpload(this.scanId)) {
+            await new Promise((r) => setTimeout(r, 5000))
+          }
+          if (dead()) return null
+        }
 
         const merged = await buildMergedWindowsVideo(this.scanId, clips, {
           token: this.clipCancelToken ?? undefined,
@@ -4548,63 +4678,26 @@ export class StudioParallelManager {
         } finally {
           releaseYt()
         }
+        if (gen === this.mergedGen) this.mergedPrepBusy = false
+        this.appendCombinedLog({
+          workerId: 'SYS',
+          level: 'SUCCESS',
+          step: up.reused ? 'merged YT link reused' : 'merged YT uploaded',
+          message: `1 merged video for ${sorted.length} window(s) -> ${up.ytUrl}. Each window uses its own start/end in AI Studio.`,
+        })
 
-        // Wait until YouTube has finished with the video before any window starts (otherwise AI
-        // Studio says "Token count failed"): any state is OK (Unlisted, Blocked, partly blocked)
-        // EXCEPT Draft / Private (those are switched to Unlisted) and still checking/processing.
-        {
-          const mergedTitle = `cmt-${this.scanId.slice(0, 8)}-w${MERGED_WINDOW_NUMBER}`
-          const waitDeadline = Date.now() + 90 * 60_000
-          let lastStatus = ''
-          for (let chk = 1; ; chk++) {
-            if (this.stoppingAll) return null
-            let statusLine = 'not on the Content page yet'
-            let ready = false
-            try {
-              const sum = await globalYtStudioController.checkAndVerifyContentPage({
-                scanId: this.scanId,
-                expectedWindows: [{ windowNumber: MERGED_WINDOW_NUMBER, title: mergedTitle, videoId: up.ytVideoId }],
-                waitForSdReady: false,
-                username,
-              })
-              const it = sum.items.find((x) => x.videoId === up.ytVideoId)
-              if (it) {
-                statusLine = `${it.visibility}${it.statusText ? ` · ${it.statusText}` : ''}`
-                ready =
-                  !/\b(draft|private|checking|processing)\b/i.test(it.visibility) &&
-                  !it.stillBusy &&
-                  !it.isProcessingSd
-              }
-            } catch (cErr) {
-              statusLine = `Content page check failed: ${cErr instanceof Error ? cErr.message.slice(0, 120) : String(cErr)}`
-            }
-            if (ready) {
-              this.appendCombinedLog({
-                workerId: 'SYS',
-                level: 'SUCCESS',
-                step: 'merged video ready on YT',
-                message: `YouTube checks/processing done (${statusLine}) after check #${chk} -> windows can start`,
-              })
-              break
-            }
-            if (Date.now() > waitDeadline) {
-              this.appendCombinedLog({
-                workerId: 'SYS',
-                level: 'RETRY',
-                step: 'merged video still busy',
-                message: `YouTube still not done after 90 min (${statusLine}) -> starting windows anyway`,
-              })
-              break
-            }
-            if (statusLine !== lastStatus || chk % 5 === 1) {
-              this.appendCombinedLog({
-                workerId: 'SYS',
-                level: 'INFO',
-                step: 'waiting YT checks',
-                message: `Merged video not ready yet (check #${chk}): ${statusLine} — windows wait (Draft/Private -> Unlisted is done automatically)`,
-              })
-              lastStatus = statusLine
-            }
+        // Wait until YouTube has finished with the video (otherwise AI Studio says "Token count
+        // failed"): any state is OK (Unlisted, Blocked, partly blocked) EXCEPT Draft / Private
+        // (switched to Unlisted automatically) and still checking / processing.
+        const ready = await waitMergedVideoReadyOnYt({
+          scanId: this.scanId,
+          mergedPath: merged.mergedPath,
+          ytVideoId: up.ytVideoId,
+          username,
+          pollMs: aheadOfTicket ? 60_000 : 30_000,
+          isStopped: () => dead(),
+          onLog: (level, step, message) => this.appendCombinedLog({ workerId: 'SYS', level, step, message }),
+          onStatus: (statusLine) => {
             for (const w of sorted) {
               if (w.status === 'QUEUED') {
                 w.stage = 'waiting YT checks'
@@ -4612,8 +4705,14 @@ export class StudioParallelManager {
               }
             }
             this.persistStateToDisk()
-            await new Promise((r) => setTimeout(r, 30_000))
-          }
+          },
+        })
+        if (!ready) return null
+
+        // Settle time: AI Studio often still cannot read a video that YouTube just finished.
+        if (!ready.timedOut) {
+          const settled = await this.waitMergedSettle(ready.readyAt, sorted, dead)
+          if (!settled) return null
         }
 
         const byWindow = new Map<number, { startSec: number; endSec: number }>()
@@ -4633,17 +4732,14 @@ export class StudioParallelManager {
               : `YT link ready (${up.ytUrl})`
           }
         }
-        this.appendCombinedLog({
-          workerId: 'SYS',
-          level: 'SUCCESS',
-          step: up.reused ? 'merged YT link reused' : 'merged YT uploaded',
-          message: `1 merged video for ${sorted.length} window(s) -> ${up.ytUrl}. Each window uses its own start/end in AI Studio.`,
-        })
+        if (dead()) return null
+        // One window tests the video first (token count); the rest start once it works.
+        this.mergedTokenGate = { videoId: up.ytVideoId, open: false, proberWindowId: null }
         this.persistStateToDisk()
         return { ytUrl: up.ytUrl, ytVideoId: up.ytVideoId, byWindow }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        if (!this.stoppingAll) {
+        if (!dead()) {
           this.appendCombinedLog({
             workerId: 'SYS',
             level: 'RETRY',
@@ -4652,9 +4748,178 @@ export class StudioParallelManager {
           })
         }
         return null
+      } finally {
+        if (gen === this.mergedGen) this.mergedPrepBusy = false
       }
     })()
     return this.mergedUploadPromise
+  }
+
+  /** Wait until MERGED_YT_SETTLE_MS after YouTube said the merged video is ready. false = stopped. */
+  private async waitMergedSettle(
+    readyAt: number,
+    wins: ParallelWindowState[],
+    dead: () => boolean,
+  ): Promise<boolean> {
+    const until = readyAt + MERGED_YT_SETTLE_MS
+    const settleMin = Math.round(MERGED_YT_SETTLE_MS / 60_000)
+    if (Date.now() >= until) {
+      this.appendCombinedLog({
+        workerId: 'SYS',
+        level: 'INFO',
+        step: 'YT settle done',
+        message: `Merged video was ready on YouTube ${Math.round((Date.now() - readyAt) / 60_000)} min ago (>= ${settleMin} min) -> no wait, 1 window tests the token count first`,
+      })
+      return true
+    }
+    this.appendCombinedLog({
+      workerId: 'SYS',
+      level: 'INFO',
+      step: 'YT settle wait',
+      message: `YouTube checks done -> waiting ${Math.ceil((until - Date.now()) / 60_000)} more min (${settleMin} min after ready, until ${new Date(until).toISOString().slice(11, 16)} UTC) so AI Studio can read the video; then 1 window tests the token count first`,
+    })
+    let lastMin = -1
+    while (Date.now() < until) {
+      if (dead()) return false
+      const leftMin = Math.ceil((until - Date.now()) / 60_000)
+      if (leftMin !== lastMin) {
+        lastMin = leftMin
+        for (const w of wins) {
+          if (w.status === 'QUEUED' || this.isWindowInFlight(w)) {
+            w.stage = `YT settle wait (${leftMin} min left)`
+            w.summaryText = `Merged video is ready on YouTube — waiting ${leftMin} more min so AI Studio can read it`
+          }
+        }
+        this.persistStateToDisk()
+        if (leftMin % 10 === 0) {
+          this.appendCombinedLog({
+            workerId: 'SYS',
+            level: 'INFO',
+            step: 'YT settle wait',
+            message: `${leftMin} min left before the windows use the merged video`,
+          })
+        }
+      }
+      await new Promise((r) => setTimeout(r, 5000))
+    }
+    this.appendCombinedLog({
+      workerId: 'SYS',
+      level: 'SUCCESS',
+      step: 'YT settle done',
+      message: `${settleMin} min settle done -> 1 window tests the token count first, the others wait for it`,
+    })
+    return true
+  }
+
+  private isWindowInFlight(w: ParallelWindowState): boolean {
+    return IN_FLIGHT_WINDOW_STATUSES.has(w.status)
+  }
+
+  /**
+   * Merged-video token gate. Returns 'probe' when this window must test the video first,
+   * 'open' when it can run, 'stopped' when the scan / window was stopped while waiting.
+   */
+  private async waitForMergedTokenGate(
+    win: ParallelWindowState,
+    workerId: string,
+    windowRange: string,
+  ): Promise<'open' | 'probe' | 'stopped'> {
+    let loggedWait = false
+    let lastStageAt = 0
+    for (;;) {
+      if (this.stoppingAll || this.stoppedWindowIds.has(win.id)) return 'stopped'
+      const g = this.mergedTokenGate
+      if (!g || g.open) return 'open'
+      const prober = g.proberWindowId ? this.windows.find((w) => w.id === g.proberWindowId) : null
+      const proberAlive =
+        Boolean(prober) &&
+        prober!.id !== win.id &&
+        this.isWindowInFlight(prober!) &&
+        !this.stoppedWindowIds.has(prober!.id)
+      if (!proberAlive) {
+        g.proberWindowId = win.id
+        win.stage = 'token probe'
+        win.summaryText = 'Testing the merged YouTube video first (token count) — other windows wait'
+        this.appendCombinedLog({
+          workerId,
+          windowId: win.id,
+          windowNumber: win.windowNumber,
+          windowRange,
+          level: 'INFO',
+          step: 'token probe start',
+          message: `Window #${win.windowNumber} tests the merged video first; the other windows start as soon as its token count works`,
+        })
+        this.persistStateToDisk()
+        return 'probe'
+      }
+      if (!loggedWait) {
+        loggedWait = true
+        this.appendCombinedLog({
+          workerId,
+          windowId: win.id,
+          windowNumber: win.windowNumber,
+          windowRange,
+          level: 'INFO',
+          step: 'waiting token probe',
+          message: `Window #${win.windowNumber} waits: Window #${prober!.windowNumber} is testing the merged video (token count)`,
+        })
+      }
+      if (Date.now() - lastStageAt > 15_000) {
+        lastStageAt = Date.now()
+        win.stage = 'waiting token probe'
+        win.summaryText = `Waiting: Window #${prober!.windowNumber} is testing the merged YouTube video (token count)`
+        this.persistStateToDisk()
+      }
+      await new Promise((r) => setTimeout(r, 2000))
+    }
+  }
+
+  /** The probe window's token count worked: every waiting window may start. */
+  private openMergedTokenGate(win: ParallelWindowState, workerId: string, windowRange: string, tokens: number) {
+    const g = this.mergedTokenGate
+    if (!g || g.open) return
+    g.open = true
+    this.appendCombinedLog({
+      workerId,
+      windowId: win.id,
+      windowNumber: win.windowNumber,
+      windowRange,
+      level: 'SUCCESS',
+      step: 'token probe OK',
+      message: `Window #${win.windowNumber}: AI Studio counted the merged video (${tokens.toLocaleString()} tokens) -> all windows start now`,
+    })
+    this.persistStateToDisk()
+  }
+
+  /**
+   * True while this scan (holding its ticket, not waiting for it) cuts its clips or cuts / joins /
+   * uploads its merged video. Pre-uploads of queued tickets wait for that.
+   */
+  public isPreparingMergedUpload(): boolean {
+    return this.isRunning() && (this.mergedPrepBusy || (this.clipsExtracting && !this.waitingForWorkerSlots))
+  }
+
+  /**
+   * Windows the next run of this scan will scan, for the pre-upload while the scan waits for its
+   * ticket. Mirrors startParallelScan: saved unfinished windows when they can be resumed,
+   * otherwise a fresh plan from the minute list and the original movie's length.
+   */
+  public planWindowsForMergedAhead(
+    minuteInput: string,
+    rawMovieDurationSec: number,
+  ): Array<{ windowNumber: number; startSec: number; endSec: number }> {
+    const overlap =
+      this.windows.length > 1 &&
+      this.windows.some(
+        (w, idx) =>
+          idx > 0 && w.runIndex === this.windows[idx - 1].runIndex && w.startSec < this.windows[idx - 1].endSec,
+      )
+    const unfinished = this.windows.filter((w) => w.status !== 'DONE' && w.status !== 'PROHIBITED')
+    if (!overlap && this.windows.length > 0 && unfinished.length > 0) {
+      return unfinished.map((w) => ({ windowNumber: w.windowNumber, startSec: w.startSec, endSec: w.endSec }))
+    }
+    const { windows } = buildParallelWindowsFromMinuteInput(minuteInput, rawMovieDurationSec)
+    return windows.map((w) => ({ windowNumber: w.windowNumber, startSec: w.startSec, endSec: w.endSec }))
   }
 
   private retryRestartWatcherActive = false
@@ -5878,3 +6143,389 @@ export function syncScanWithParallelReportIfNeeded(scan: Scan): boolean {
 }
 
 export const studioParallelManager = getStudioParallelManager('default')
+
+// ---------------------------------------------------------------------------
+// MERGED YOUTUBE VIDEO: keep-alive registry, YouTube ready wait, pre-upload for queued tickets
+// ---------------------------------------------------------------------------
+
+interface MergedAheadEntry {
+  scanId: string
+  cancelled: boolean
+  /** Cutting / joining / uploading has begun (before that, the real run simply takes over). */
+  started: boolean
+  /** Resolves when the pre-upload's cut / join / upload is over (done, failed or stopped). */
+  prep: Promise<void>
+}
+
+interface MergedAheadState {
+  entries: Map<string, MergedAheadEntry>
+  /** Scans whose merged YouTube video must not be deleted by another scan's cleanup. */
+  keep: Set<string>
+  chain: Promise<void>
+}
+
+function mergedAheadState(): MergedAheadState {
+  const g = globalThis as unknown as { __cmtMergedAheadState?: MergedAheadState }
+  if (!g.__cmtMergedAheadState) {
+    g.__cmtMergedAheadState = { entries: new Map(), keep: new Set(), chain: Promise.resolve() }
+  }
+  return g.__cmtMergedAheadState
+}
+
+function markScanKeepsYtVideo(scanId: string, keep: boolean): void {
+  if (!scanId || scanId === 'default') return
+  const st = mergedAheadState()
+  if (keep) st.keep.add(scanId)
+  else st.keep.delete(scanId)
+}
+
+/**
+ * Another scan that still needs its merged YouTube video (uploaded ahead and waiting for its
+ * ticket, or scanning). Returns a reason for the log, or null. Finished / failed / stopped /
+ * deleted scans are dropped from the list.
+ */
+export function otherScanKeepingYtVideo(excludeScanId: string): string | null {
+  const st = mergedAheadState()
+  for (const id of Array.from(st.keep)) {
+    if (id === excludeScanId) continue
+    const s = getScan(id)
+    if (!s || s.status === 'done' || s.status === 'error' || s.status === 'stopped') {
+      if (!getManagersMap().get(id)?.isRunning()) {
+        st.keep.delete(id)
+        continue
+      }
+    }
+    const label = s?.shortName || id.slice(0, 8)
+    return `Ticket #${s?.chunkTicket ?? '?'} ("${label}") already has its merged video on YouTube and still needs it`
+  }
+  return null
+}
+
+function otherScanPreparingMergedUpload(excludeScanId: string): boolean {
+  for (const [id, mgr] of getManagersMap().entries()) {
+    if (id === excludeScanId) continue
+    // Optional call: a manager object may come from another server bundle of this module.
+    if ((mgr as { isPreparingMergedUpload?: () => boolean }).isPreparingMergedUpload?.()) return true
+  }
+  return false
+}
+
+/** One queued ticket cuts / joins / uploads at a time (in the order they started waiting). */
+async function acquireMergedAheadChain(): Promise<() => void> {
+  const st = mergedAheadState()
+  let release!: () => void
+  const mine = new Promise<void>((r) => {
+    release = r
+  })
+  const prev = st.chain
+  st.chain = prev.then(() => mine)
+  await prev
+  return release
+}
+
+/**
+ * The real run of a scan starts: wait until its pre-upload (if any) has finished cutting /
+ * joining / uploading (the run reuses those files), then stop the pre-upload's YouTube polling.
+ */
+async function takeOverMergedAhead(
+  scanId: string,
+  isStopped: () => boolean,
+  onWaitLog?: () => void,
+): Promise<void> {
+  const st = mergedAheadState()
+  const entry = st.entries.get(scanId)
+  if (!entry) return
+  if (!entry.started) {
+    // Still waiting for its turn to cut / upload: the real run does it itself.
+    entry.cancelled = true
+    st.entries.delete(scanId)
+    return
+  }
+  let prepOver = false
+  void entry.prep.then(
+    () => {
+      prepOver = true
+    },
+    () => {
+      prepOver = true
+    },
+  )
+  await new Promise((r) => setTimeout(r, 0))
+  if (!prepOver) onWaitLog?.()
+  while (!prepOver && !isStopped()) {
+    await new Promise((r) => setTimeout(r, 1000))
+  }
+  entry.cancelled = true
+  if (st.entries.get(scanId) === entry) st.entries.delete(scanId)
+}
+
+/**
+ * Poll YouTube Studio until the merged video is done: any state (Unlisted, Blocked, partly
+ * blocked) EXCEPT Draft / Private (switched to Unlisted by the check) and still checking /
+ * processing. The first "ready" time is saved in the sidecar, so the settle wait counts from
+ * then even across runs. null = stopped; timedOut = still busy after 90 min.
+ */
+async function waitMergedVideoReadyOnYt(p: {
+  scanId: string
+  mergedPath: string
+  ytVideoId: string
+  username: string
+  pollMs: number
+  isStopped: () => boolean
+  onLog: (level: ParallelLogLevel, step: string, message: string) => void
+  onStatus?: (statusLine: string) => void
+}): Promise<{ readyAt: number; timedOut: boolean } | null> {
+  const mergedTitle = `cmt-${p.scanId.slice(0, 8)}-w${MERGED_WINDOW_NUMBER}`
+  const waitDeadline = Date.now() + 90 * 60_000
+  let lastStatus = ''
+  for (let chk = 1; ; chk++) {
+    if (p.isStopped()) return null
+    let statusLine = 'not on the Content page yet'
+    let ready = false
+    try {
+      const sum = await globalYtStudioController.checkAndVerifyContentPage({
+        scanId: p.scanId,
+        expectedWindows: [{ windowNumber: MERGED_WINDOW_NUMBER, title: mergedTitle, videoId: p.ytVideoId }],
+        waitForSdReady: false,
+        username: p.username,
+      })
+      const it = sum.items.find((x) => x.videoId === p.ytVideoId)
+      if (it) {
+        statusLine = `${it.visibility}${it.statusText ? ` · ${it.statusText}` : ''}`
+        ready =
+          !/\b(draft|private|checking|processing)\b/i.test(it.visibility) && !it.stillBusy && !it.isProcessingSd
+      }
+    } catch (cErr) {
+      statusLine = `Content page check failed: ${cErr instanceof Error ? cErr.message.slice(0, 120) : String(cErr)}`
+    }
+    if (p.isStopped()) return null
+    if (ready) {
+      const saved = readClipYtReadyAt(p.mergedPath, p.ytVideoId)
+      const readyAt = saved ?? Date.now()
+      if (!saved) saveClipYtReadyAt(p.mergedPath, p.ytVideoId, readyAt)
+      p.onLog(
+        'SUCCESS',
+        'merged video ready on YT',
+        `YouTube checks/processing done (${statusLine}) after check #${chk}${
+          saved ? ` — ready since ${Math.round((Date.now() - saved) / 60_000)} min` : ''
+        }`,
+      )
+      return { readyAt, timedOut: false }
+    }
+    if (Date.now() > waitDeadline) {
+      p.onLog(
+        'RETRY',
+        'merged video still busy',
+        `YouTube still not done after 90 min (${statusLine}) -> no settle wait; 1 window tests the token count (retry every 10 min until it works)`,
+      )
+      return { readyAt: Date.now(), timedOut: true }
+    }
+    if (statusLine !== lastStatus || chk % 5 === 1) {
+      p.onLog(
+        'INFO',
+        'waiting YT checks',
+        `Merged video not ready yet (check #${chk}): ${statusLine} — windows wait (Draft/Private -> Unlisted is done automatically)`,
+      )
+      lastStatus = statusLine
+    }
+    p.onStatus?.(statusLine)
+    const until = Date.now() + p.pollMs
+    while (Date.now() < until) {
+      if (p.isStopped()) return null
+      await new Promise((r) => setTimeout(r, 1000))
+    }
+  }
+}
+
+/** Same minute list the scheduler hands to startParallelScan (studioMinuteInput, else the applied minutes). */
+function minuteInputForMergedAhead(scan: Scan): string {
+  let minuteInput = (scan.studioMinuteInput || '').trim()
+  const applied = scan.geminiPrescan?.appliedMinutes
+  if (!minuteInput && Array.isArray(applied) && applied.length > 0) {
+    const sorted = Array.from(new Set(applied)).sort((a, b) => a - b)
+    const parts: string[] = []
+    let rStart = sorted[0]
+    let rPrev = sorted[0]
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] === rPrev + 1) {
+        rPrev = sorted[i]
+      } else {
+        parts.push(rStart === rPrev ? `${rStart}` : `${rStart}-${rPrev}`)
+        rStart = sorted[i]
+        rPrev = sorted[i]
+      }
+    }
+    parts.push(rStart === rPrev ? `${rStart}` : `${rStart}-${rPrev}`)
+    minuteInput = parts.join(', ')
+  }
+  return minuteInput
+}
+
+/**
+ * A scan started waiting for its chunk-scan ticket (another scan is scanning): cut its window
+ * clips, join them, upload the merged video and wait for YouTube's checks NOW, so when its turn
+ * comes the settle time is already over. Uses exactly the files the real run uses (same clip
+ * names, same merged key, same sidecar), so the real run just reuses the upload.
+ */
+function startMergedPreUploadAhead(scanId: string, isStopping?: () => boolean): void {
+  if (!scanId || scanId === 'default') return
+  const st = mergedAheadState()
+  if (st.entries.has(scanId)) return
+  const mgr = getStudioParallelManager(scanId)
+  // A manager that is already started waits for the ticket itself and uploads ahead on its own.
+  if (mgr.isRunning()) return
+
+  let resolvePrep!: () => void
+  const entry: MergedAheadEntry = {
+    scanId,
+    cancelled: false,
+    started: false,
+    prep: new Promise<void>((r) => {
+      resolvePrep = r
+    }),
+  }
+  st.entries.set(scanId, entry)
+  const token = new CancelToken()
+  const stopped = (): boolean => {
+    if (entry.cancelled || Boolean(isStopping?.())) return true
+    const s = getScan(scanId)
+    return !s || s.status === 'done' || s.status === 'error'
+  }
+  const say = (level: ParallelLogLevel, step: string, message: string) => {
+    try {
+      const s = getScan(scanId)
+      if (s) {
+        addLog(s, level === 'SUCCESS' ? 'success' : level === 'RETRY' || level === 'ERROR' ? 'warn' : 'info', `[YT pre-upload] ${message}`)
+        saveScan(s)
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      mgr.appendCombinedLog({ workerId: 'SYS', level, step, message })
+    } catch {
+      /* ignore */
+    }
+  }
+
+  void (async () => {
+    let ok = false
+    let prepOver = false
+    const finishPrep = () => {
+      if (!prepOver) {
+        prepOver = true
+        resolvePrep()
+      }
+    }
+    try {
+      const scan = getScan(scanId)
+      if (!scan) return
+      const username = scan.ownerUsername || 'admin'
+      const cfg = await loadStudioUserConfig(username)
+      if (cfg.ytMergedSingleUpload === false) return
+      const moviePath = path.join(mgr.getScanMediaDir(), 'movie.mp4')
+      if (!fs.existsSync(moviePath) || fs.statSync(moviePath).size <= 0) return
+      const hasYt =
+        Boolean(cfg.encryptedYtCookies) ||
+        Boolean(cfg.ytChannelId || cfg.ytChannelHandle) ||
+        globalYtStudioController.isSessionActiveOrLocked()
+      if (!hasYt) return
+      const minuteInput = minuteInputForMergedAhead(scan)
+      if (!minuteInput) return
+      const rawDur = await probeDuration(moviePath)
+      if (!Number.isFinite(rawDur) || rawDur <= 0) return
+      const plan = mgr
+        .planWindowsForMergedAhead(minuteInput, rawDur)
+        .sort((a, b) => a.windowNumber - b.windowNumber)
+      if (plan.length === 0 || stopped()) return
+      markScanKeepsYtVideo(scanId, true)
+
+      let up: { ytUrl: string; ytVideoId: string; reused: boolean }
+      let merged: Awaited<ReturnType<typeof buildMergedWindowsVideo>>
+      const releaseChain = await acquireMergedAheadChain()
+      try {
+        // The scan that is scanning right now cuts / uploads first.
+        while (!stopped() && otherScanPreparingMergedUpload(scanId)) {
+          await new Promise((r) => setTimeout(r, 5000))
+        }
+        if (stopped()) return
+        entry.started = true
+        say(
+          'INFO',
+          'YT pre-upload start',
+          `Ticket #${scan.chunkTicket ?? '?'} waits for its turn -> cutting ${plan.length} window clip(s), joining them and uploading the merged video now, so this scan can start right after the current one`,
+        )
+        const clips: { windowNumber: number; clipPath: string }[] = []
+        for (const w of plan) {
+          if (stopped()) return
+          const c = await ensureWindowClip(
+            scanId,
+            { windowNumber: w.windowNumber, startSec: w.startSec, endSec: w.endSec },
+            { token },
+          )
+          clips.push({ windowNumber: w.windowNumber, clipPath: c.clipPath })
+        }
+        if (stopped()) return
+        merged = await buildMergedWindowsVideo(scanId, clips, { token })
+        if (stopped()) return
+        const releaseYt = await globalYtStudioUploadGate.acquire()
+        try {
+          up = await globalYtStudioController.uploadWindowClip({
+            clipPath: merged.mergedPath,
+            scanId,
+            windowNumber: MERGED_WINDOW_NUMBER,
+            visibility: cfg.ytVisibility === 'private' ? 'private' : 'unlisted',
+            username,
+          })
+        } finally {
+          releaseYt()
+        }
+      } finally {
+        releaseChain()
+      }
+      finishPrep()
+      say(
+        'SUCCESS',
+        up.reused ? 'YT pre-upload reused' : 'YT pre-upload done',
+        `Merged video (${(merged.totalSec / 60).toFixed(1)} min, ${plan.length} windows) is on YouTube: ${up.ytUrl} — waiting for YouTube checks`,
+      )
+      const ready = await waitMergedVideoReadyOnYt({
+        scanId,
+        mergedPath: merged.mergedPath,
+        ytVideoId: up.ytVideoId,
+        username,
+        pollMs: 60_000,
+        isStopped: stopped,
+        onLog: (level, step, message) => say(level, step, message),
+      })
+      if (ready && !ready.timedOut) {
+        say(
+          'INFO',
+          'YT pre-upload ready',
+          `The ${Math.round(MERGED_YT_SETTLE_MS / 60_000)} min settle time counts from now; if this ticket's turn comes after that, its windows start without that wait`,
+        )
+      }
+      ok = Boolean(ready)
+    } catch (err) {
+      if (!stopped()) {
+        const msg = err instanceof Error ? err.message : String(err)
+        say('RETRY', 'YT pre-upload failed', `${msg.slice(0, 220)} — the normal upload runs when this ticket's turn comes`)
+      }
+    } finally {
+      finishPrep()
+      if (!ok && !entry.cancelled) {
+        token.cancel()
+        if (st.entries.get(scanId) === entry) st.entries.delete(scanId)
+        if (!getStudioParallelManager(scanId).isRunning()) markScanKeepsYtVideo(scanId, false)
+      }
+    }
+  })()
+}
+
+registerChunkQueueWaitHook((scanId, isStopping) => {
+  try {
+    startMergedPreUploadAhead(scanId, isStopping)
+  } catch {
+    /* never break the ticket queue */
+  }
+})

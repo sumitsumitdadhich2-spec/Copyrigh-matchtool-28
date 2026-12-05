@@ -6547,6 +6547,16 @@ export class StudioBrowserController {
     parallelMode?: boolean
     maxAttempts?: number
     measuredTokenRate?: number | null
+    /**
+     * Merged upload: this window tests the merged YouTube video before the other windows start.
+     * onTokensSettled = AI Studio counted it (the others may start). On "Token count failed" the
+     * job waits TOKEN_COUNT_RETRY_WAIT_MIN, hard refreshes and tests again — without using up
+     * attempts — until it works or the scan is stopped.
+     */
+    tokenProbe?: {
+      onTokensSettled: (tokens: number) => void
+      onTokenCountFailed: (failCount: number, waitMin: number) => void
+    } | null
     onLog?: (level: 'info' | 'warn' | 'error' | 'success', msg: string) => void
   }): Promise<
     | { status: 'shrink_needed'; tokenCount: number; maxInputTokens: number }
@@ -6632,6 +6642,17 @@ export class StudioBrowserController {
     let internalErrorRefreshes = 0
     const MAX_INVALID_RESULT_RETRIES = parallelMode ? MAX_ATTEMPTS : 3
     let invalidResultRetries = 0
+    // "Token count failed" on the YouTube movie video (YouTube / AI Studio not done with it yet)
+    // Merged upload: the movie video on YouTube is the merged one (title cmt-<scan>-w0), so
+    // YouTube fixes (Unlisted) must target window 0, never this window's own number.
+    const ytVideoWindowNumber = movieYoutubeRange ? 0 : windowNumber
+    const TOKEN_COUNT_RETRY_WAIT_MIN = 10
+    const MAX_TOKEN_COUNT_LONG_WAITS = 6
+    let tokenProbePassed = false
+    let tokenProbeFails = 0
+    let tokenCountFailStreak = 0
+    let tokenCountLongWaits = 0
+    let tokenWaitHardRefresh = false
 
     // Allowed models: Argon, Gemini 3.8 Flash, Hydrogen, Neon, Gemini 3.6 Flash (never Carbon / 3.7).
     // Max windows per model (STUDIO_MODEL_MAX_WINDOWS, e.g. Argon 2) via this.profileDirName lease.
@@ -6919,7 +6940,10 @@ export class StudioBrowserController {
             page = freshPage
 
             const targetNewChatUrl = buildNewChatUrlForModel(activeModelName)
-            const refreshLogStep = `internal error -> hard refresh + new page (refresh ${internalErrorRefreshes}/${MAX_INTERNAL_ERROR_REFRESH})`
+            const refreshLogStep = tokenWaitHardRefresh
+              ? 'token count wait -> hard refresh + new page'
+              : `internal error -> hard refresh + new page (refresh ${internalErrorRefreshes}/${MAX_INTERNAL_ERROR_REFRESH})`
+            tokenWaitHardRefresh = false
             const refreshDetail = `${jobLabel} (refresh ${internalErrorRefreshes}/${MAX_INTERNAL_ERROR_REFRESH}, model=${activeModelName}, url=${targetNewChatUrl})`
             this.logStep(refreshLogStep, refreshDetail, 'info')
             onLog?.('info', `${refreshLogStep}: ${refreshDetail}`)
@@ -7368,6 +7392,20 @@ export class StudioBrowserController {
           throw new Error(
             `FPS/range not applied: token counter (${tokens}) is implausibly low for ${totalVideoSec.toFixed(0)}s at 24 FPS (expected >= ${minPlausible24FpsTokens})`,
           )
+        }
+        tokenCountFailStreak = 0
+        if (params.tokenProbe && !tokenProbePassed) {
+          tokenProbePassed = true
+          this.logStep(
+            'token probe OK',
+            `${jobLabel}: AI Studio counted the YouTube video (${tokens.toLocaleString()} tokens) -> other windows may start`,
+            'info',
+          )
+          try {
+            params.tokenProbe.onTokensSettled(tokens)
+          } catch {
+            /* ignore */
+          }
         }
 
         // Item 1 & Item 2: Do the token-limit shrink check BEFORE pressing Run
@@ -7876,10 +7914,11 @@ export class StudioBrowserController {
                 this.reportStudioAccountError('403', jobLabel, onLog)
                 if (sameChatAuthErrors % 2 === 0 && movieYoutubeUrl) {
                   const workerLabel = this.workerTag.replace(/^\[|\]$/g, '') || 'W00'
-                  await globalYtStudioController
+                  // Background check: never hold this chat behind another scan's YouTube upload.
+                  void globalYtStudioController
                     .enqueueMakeVideoUnlisted({
                       scanId: scanId || undefined,
-                      windowNumber,
+                      windowNumber: ytVideoWindowNumber,
                       youtubeUrl: movieYoutubeUrl,
                       username,
                       workerLabel,
@@ -7938,10 +7977,11 @@ export class StudioBrowserController {
               // If movieYoutubeUrl is used and 403 PERMISSION_DENIED happens repeatedly, ensure the YouTube video is Unlisted (not stuck in Draft/Private)
               if (isEvenBrowserRestart && movieYoutubeUrl) {
                 const workerLabel = this.workerTag.replace(/^\[|\]$/g, '') || 'W00'
-                await globalYtStudioController
+                // Background check: never hold this window behind another scan's YouTube upload.
+                void globalYtStudioController
                   .enqueueMakeVideoUnlisted({
                     scanId: scanId || undefined,
-                    windowNumber,
+                    windowNumber: ytVideoWindowNumber,
                     youtubeUrl: movieYoutubeUrl,
                     username,
                     workerLabel,
@@ -9187,6 +9227,43 @@ export class StudioBrowserController {
           throw err
         }
         const backoffSec = 15
+        // "Token count failed" on the YouTube movie video: YouTube / AI Studio is not done with
+        // the video yet. The probe window (merged upload) waits 10 min, hard refreshes and tests
+        // again until it works; any other window does the same after 3 failures in a row (max 6
+        // waits). These waits never use up the window's attempts.
+        if (/Token count failed/i.test(msg) && movieYoutubeUrl) {
+          tokenCountFailStreak += 1
+          const isProbe = Boolean(params.tokenProbe) && !tokenProbePassed
+          const longWait =
+            isProbe || (tokenCountFailStreak >= 3 && tokenCountLongWaits < MAX_TOKEN_COUNT_LONG_WAITS)
+          if (longWait) {
+            if (isProbe) tokenProbeFails += 1
+            else tokenCountLongWaits += 1
+            const why = isProbe
+              ? `token probe #${tokenProbeFails}: AI Studio cannot read the YouTube video yet`
+              : `"Token count failed" ${tokenCountFailStreak}x in a row (wait ${tokenCountLongWaits}/${MAX_TOKEN_COUNT_LONG_WAITS})`
+            const waitLog = `${jobLabel}: ${why} -> waiting ${TOKEN_COUNT_RETRY_WAIT_MIN} min, then hard refresh + same window again (attempt not counted)`
+            this.logStep('token count failed -> wait', waitLog, 'warn')
+            onLog?.('warn', waitLog)
+            if (isProbe) {
+              try {
+                params.tokenProbe?.onTokenCountFailed(tokenProbeFails, TOKEN_COUNT_RETRY_WAIT_MIN)
+              } catch {
+                /* ignore */
+              }
+            }
+            const waitUntil = Date.now() + TOKEN_COUNT_RETRY_WAIT_MIN * 60_000
+            while (Date.now() < waitUntil) {
+              await this.waitIfPausedOrThrowIfStopped(scope)
+              await new Promise((r) => setTimeout(r, 1000))
+            }
+            tokenCountFailStreak = 0
+            pendingInternalErrorAction = 'hard_refresh_new_page'
+            tokenWaitHardRefresh = true
+            attempt -= 1
+            continue
+          }
+        }
         if (msg.startsWith('YT_VIDEO_IS_PRIVATE:')) {
           const workerLabel = this.workerTag.replace(/^\[|\]$/g, '') || 'W00'
           const parts = msg.split(':')
@@ -9225,7 +9302,7 @@ export class StudioBrowserController {
           await globalYtStudioController
             .enqueueMakeVideoUnlisted({
               scanId: scanId || undefined,
-              windowNumber,
+              windowNumber: ytVideoWindowNumber,
               youtubeUrl: privUrl || movieYoutubeUrl || undefined,
               username,
               workerLabel,

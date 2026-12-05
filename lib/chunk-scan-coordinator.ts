@@ -51,6 +51,7 @@ interface GlobalCoordinatorState {
   externalWindowCompletionChecker?: (scanId: string) => { done: boolean; reason?: string } | null
   schedulerChunkChecker?: (scanId: string) => boolean
   minuteFinderActiveChecker?: (scanId: string) => boolean
+  queueWaitHook?: (scanId: string, isStopping?: () => boolean) => void
 }
 
 const gState: GlobalCoordinatorState = (() => {
@@ -87,6 +88,16 @@ export function registerMinuteFinderActiveChecker(
   checker: (scanId: string) => boolean,
 ): void {
   gState.minuteFinderActiveChecker = checker
+}
+
+/**
+ * Called once when a scan starts waiting for its chunk-scan ticket (another scan holds the lock).
+ * The parallel manager uses it to upload this scan's merged YouTube video ahead of its turn.
+ */
+export function registerChunkQueueWaitHook(
+  hook: (scanId: string, isStopping?: () => boolean) => void,
+): void {
+  gState.queueWaitHook = hook
 }
 
 function isScanRunningInMemory(scanId: string): boolean {
@@ -988,6 +999,11 @@ class ChunkScanCoordinator {
       this.waitQueue.push(waiter)
       this.sortQueueByTicket()
       this.syncQueueBadgesOnDisk()
+      try {
+        gState.queueWaitHook?.(scanId, waiter.isStopping)
+      } catch {
+        /* ignore hook errors */
+      }
 
       const pos = this.waitQueue.findIndex((w) => w.scanId === scanId) + 1
       const currentBlocking = this.findBlockingLowerTicketScan(scanId, ticket)
