@@ -7323,8 +7323,8 @@ export class StudioBrowserController {
           let pollCount = 0
           let failedChipPolls = 0
           let triedFailedChipResave = false
-          // A clip uploaded from disk can take longer to be counted than a YouTube link.
-          const tokenWaitSec = movieYoutubeUrl ? 60 : 120
+          // A clip uploaded from disk can take much longer to be counted than a YouTube link.
+          const tokenWaitSec = movieYoutubeUrl ? 60 : 300
           const tokenWaitDeadline = Date.now() + tokenWaitSec * 1000
 
           while (Date.now() < tokenWaitDeadline) {
@@ -7395,10 +7395,13 @@ export class StudioBrowserController {
                 lastReadTokens = readVal
                 consecutiveSameReads = 0
               }
-              this.logStep(
-                `token poll ${pollCount}s`,
-                `${readVal.toLocaleString()} tokens (min ${minPlausible24FpsTokens.toLocaleString()}, settled ${consecutiveSameReads}/3)`,
-              )
+              // 5 min wait for a disk upload: log every second for 30s, then every 10s
+              if (pollCount <= 30 || pollCount % 10 === 0 || consecutiveSameReads >= 1) {
+                this.logStep(
+                  `token poll ${pollCount}s`,
+                  `${readVal.toLocaleString()} tokens (min ${minPlausible24FpsTokens.toLocaleString()}, settled ${consecutiveSameReads}/3)`,
+                )
+              }
               if (readVal >= minPlausible24FpsTokens && consecutiveSameReads >= 3) {
                 settledTokens = readVal
                 tokens = settledTokens
@@ -7408,7 +7411,7 @@ export class StudioBrowserController {
             } else {
               lastReadTokens = null
               consecutiveSameReads = 0
-              this.logStep(
+              if (pollCount <= 30 || pollCount % 10 === 0) this.logStep(
                 `token poll ${pollCount}s`,
                 chipStatus.totalChips >= 2
                   ? `waiting for all ${chipStatus.totalChips} video chips to finish token count (${chipStatus.readyChips}/${chipStatus.totalChips} ready)`
@@ -7420,7 +7423,7 @@ export class StudioBrowserController {
 
         if (tokens === null) {
           throw new Error(
-            `Token counter never settled for all attached video chips after ${movieYoutubeUrl ? 60 : 120}s on ${jobLabel} — retrying in fresh chat`,
+            `Token counter never settled for all attached video chips after ${movieYoutubeUrl ? 60 : 300}s on ${jobLabel} — retrying in fresh chat`,
           )
         } else if (settledTokens === null) {
           throw new Error(
