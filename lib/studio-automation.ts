@@ -4704,6 +4704,8 @@ export class StudioBrowserController {
       label: 'short' | 'movie'
       youtubeUrl?: string | null
       driveFileName?: string | null
+      /** Pick driveFileName from the Drive picker's "Recent" list (search as backup), else disk upload. */
+      drivePreferRecent?: boolean
       localFilePath?: string | null
       startSec: number
       endSec: number
@@ -4874,6 +4876,28 @@ export class StudioBrowserController {
         await page.keyboard.press('Escape').catch(() => {})
         if (ytAttempt < maxYtAttempts) {
           await new Promise((r) => setTimeout(r, 25_000))
+        }
+      }
+    } else if (driveFileName && params.drivePreferRecent) {
+      // Already uploaded once (AI Studio keeps uploads in Drive): + -> Drive -> Recent -> this file
+      const picked = await this.pickDriveFileFromRecent(page, driveFileName, label)
+      if (picked) {
+        attachSucceeded = await waitForChipAfterAttach(180_000, false)
+        if (attachSucceeded) this.logStep(`attached ${label} from Drive`, `${driveFileName} (Drive "Recent", no new upload)`, 'info')
+      }
+      if (!attachSucceeded && localFilePath && fs.existsSync(localFilePath)) {
+        this.logStep(
+          `${label} not attached from Drive -> disk upload`,
+          `${driveFileName} ${picked ? 'was picked but no chip appeared' : 'not found in Drive "Recent" / search'} -> uploading from disk`,
+          'warn',
+        )
+        await this.closeDrivePickerIfOpen(page)
+        await this.syncFallbackMediaChips(page)
+        if ((await chipsLocator.count()) <= chipsBefore) {
+          await this.uploadLocalFileToStudio(page, localFilePath)
+          attachSucceeded = await waitForChipAfterAttach(300_000, true)
+        } else {
+          attachSucceeded = await waitForChipAfterAttach(30_000, false)
         }
       }
     } else if (driveFileName) {
@@ -5129,6 +5153,125 @@ export class StudioBrowserController {
       `chip #${targetChipIndex} · ${startStr}–${endStr} @ ${fps} FPS (verified)`,
       'success',
     )
+  }
+
+  /** Close a Google Drive picker that is still open (Cancel / close button, then Escape). */
+  private async closeDrivePickerIfOpen(page: Page): Promise<void> {
+    const pickerFrame = page
+      .frames()
+      .find((f) => /docs\.google\.com\/picker|drive\.google\.com\/picker/i.test(f.url()))
+    if (pickerFrame) {
+      for (const sel of ['[aria-label="Close" i]', 'div[role="button"]:has-text("Cancel")', 'button:has-text("Cancel")']) {
+        const btn = pickerFrame.locator(sel).first()
+        if ((await btn.count().catch(() => 0)) > 0) {
+          await btn.click({ timeout: 1500 }).catch(() => {})
+          break
+        }
+      }
+    }
+    await page.keyboard.press('Escape').catch(() => {})
+    await new Promise((r) => setTimeout(r, 500))
+  }
+
+  /**
+   * + (Insert) -> Drive -> "Recent" tab -> click the file with this name -> Select.
+   * Not in Recent -> the picker's search box. Returns true when a file was selected.
+   */
+  private async pickDriveFileFromRecent(page: Page, fileName: string, label: string): Promise<boolean> {
+    const insertBtn = await findFirstVisibleLocator(page, STUDIO_SELECTORS.insertMediaButton, 4000)
+    if (!insertBtn) {
+      this.logStep(`Drive pick (${label})`, 'Insert (+) button not found', 'warn')
+      return false
+    }
+    await insertBtn.click().catch(() => {})
+    await new Promise((r) => setTimeout(r, 600))
+    const driveOpt = await findFirstVisibleLocator(page, STUDIO_SELECTORS.insertMenuDriveOption, 3000)
+    if (!driveOpt) {
+      this.logStep(`Drive pick (${label})`, 'Drive option not found in the Insert menu', 'warn')
+      await page.keyboard.press('Escape').catch(() => {})
+      return false
+    }
+    await driveOpt.click().catch(() => {})
+
+    // Wait for the Google Picker to load
+    let pickerFrame: ReturnType<Page['frames']>[number] | null = null
+    const loadDeadline = Date.now() + 25_000
+    while (Date.now() < loadDeadline) {
+      pickerFrame =
+        page.frames().find((f) => /docs\.google\.com\/picker|drive\.google\.com\/picker/i.test(f.url())) ||
+        page.frames().find((f) => /docs\.google\.com|drive\.google\.com/i.test(f.url())) ||
+        null
+      if (pickerFrame) {
+        const ready = await pickerFrame
+          .locator('[role="tab"], [role="gridcell"], [role="option"], [role="row"], input')
+          .count()
+          .catch(() => 0)
+        if (ready > 0) break
+      }
+      await new Promise((r) => setTimeout(r, 500))
+    }
+    if (!pickerFrame) {
+      this.logStep(`Drive pick (${label})`, 'Drive picker did not open', 'warn')
+      await page.keyboard.press('Escape').catch(() => {})
+      return false
+    }
+    const frame = pickerFrame
+    const escapedName = fileName.replace(/"/g, '\\"')
+    const findFileItem = async () => {
+      const candidates = [
+        frame.locator(`[aria-label*="${escapedName}"]`).first(),
+        frame.locator(`[data-tooltip*="${escapedName}"]`).first(),
+        frame.getByText(fileName, { exact: true }).first(),
+      ]
+      for (const loc of candidates) {
+        if ((await loc.count().catch(() => 0)) > 0 && (await loc.isVisible().catch(() => false))) return loc
+      }
+      return null
+    }
+    const selectItem = async (item: NonNullable<Awaited<ReturnType<typeof findFileItem>>>) => {
+      await item.click({ timeout: 3000 }).catch(() => {})
+      await new Promise((r) => setTimeout(r, 500))
+      const selectBtn = await findFirstVisibleLocator(frame, STUDIO_SELECTORS.drivePickerSelectButton, 3000)
+      if (selectBtn) await selectBtn.click().catch(() => {})
+      else await item.dblclick({ timeout: 3000 }).catch(() => {})
+    }
+
+    // 1. "Recent" tab
+    const recentTab = frame.getByRole('tab', { name: /recent/i }).first()
+    if ((await recentTab.count().catch(() => 0)) > 0) {
+      await recentTab.click({ timeout: 3000 }).catch(() => {})
+    } else {
+      await frame.getByText(/^Recent$/i).first().click({ timeout: 3000 }).catch(() => {})
+    }
+    let item = null as Awaited<ReturnType<typeof findFileItem>>
+    for (let i = 0; i < 8 && !item; i++) {
+      await new Promise((r) => setTimeout(r, 1000))
+      item = await findFileItem()
+    }
+    if (item) {
+      this.logStep(`Drive pick (${label})`, `found ${fileName} in Drive "Recent" -> selecting`, 'info')
+      await selectItem(item)
+      return true
+    }
+
+    // 2. Search by name
+    const searchBox = await findFirstVisibleLocator(frame, STUDIO_SELECTORS.drivePickerSearchInput, 4000)
+    if (searchBox) {
+      await searchBox.fill(fileName).catch(() => {})
+      await searchBox.press('Enter').catch(() => {})
+      for (let i = 0; i < 8 && !item; i++) {
+        await new Promise((r) => setTimeout(r, 1000))
+        item = await findFileItem()
+      }
+      if (item) {
+        this.logStep(`Drive pick (${label})`, `found ${fileName} by Drive search -> selecting`, 'info')
+        await selectItem(item)
+        return true
+      }
+    }
+    this.logStep(`Drive pick (${label})`, `${fileName} not found in Drive "Recent" or search`, 'warn')
+    await this.closeDrivePickerIfOpen(page)
+    return false
   }
 
   private async uploadLocalFileToStudio(page: Page, filePath: string) {
@@ -6660,6 +6803,12 @@ export class StudioBrowserController {
     let tokenCountFailStreak = 0
     let tokenCountLongWaits = 0
     let tokenWaitHardRefresh = false
+    // Skip YouTube upload: the movie clip comes from disk (AI Studio also stores it in Drive).
+    // A 403 there -> no "Continue": hard refresh + new page, then the clip is attached from
+    // Drive "Recent" (no second upload); not found there -> disk upload again.
+    const directClipMovie = Boolean(windowClip) && !movieYoutubeUrl
+    let movieFromDriveNext = false
+    let directClip403Refresh = false
 
     // "Token count failed": only these two models can count the video -> from then on the job
     // (and the scan) uses nothing else, whatever the account's model setting is.
@@ -6972,10 +7121,13 @@ export class StudioBrowserController {
             page = freshPage
 
             const targetNewChatUrl = buildNewChatUrlForModel(activeModelName)
-            const refreshLogStep = tokenWaitHardRefresh
-              ? 'token count wait -> hard refresh + new page'
-              : `internal error -> hard refresh + new page (refresh ${internalErrorRefreshes}/${MAX_INTERNAL_ERROR_REFRESH})`
+            const refreshLogStep = directClip403Refresh
+              ? '403 (clip upload) -> hard refresh + new page'
+              : tokenWaitHardRefresh
+                ? 'token count wait -> hard refresh + new page'
+                : `internal error -> hard refresh + new page (refresh ${internalErrorRefreshes}/${MAX_INTERNAL_ERROR_REFRESH})`
             tokenWaitHardRefresh = false
+            directClip403Refresh = false
             const refreshDetail = `${jobLabel} (refresh ${internalErrorRefreshes}/${MAX_INTERNAL_ERROR_REFRESH}, model=${activeModelName}, url=${targetNewChatUrl})`
             this.logStep(refreshLogStep, refreshDetail, 'info')
             onLog?.('info', `${refreshLogStep}: ${refreshDetail}`)
@@ -7246,7 +7398,10 @@ export class StudioBrowserController {
                 } else if (windowClip) {
                   await this.attachVideoAndConfigureRange(page, {
                     label: 'movie',
-                    driveFileName: null,
+                    // After a 403: the clip is already in Drive (AI Studio stored it at the first
+                    // upload) -> take it from Drive "Recent"; not there -> disk upload.
+                    driveFileName: movieFromDriveNext ? path.basename(windowClip.clipPath) : null,
+                    drivePreferRecent: movieFromDriveNext,
                     localFilePath: windowClip.clipPath,
                     startSec: 0,
                     endSec: windowClip.durationSec,
@@ -7550,6 +7705,55 @@ export class StudioBrowserController {
         // only then the old hard reset / new chat path.
         const MAX_SAME_CHAT_AUTH_ERRORS = 6
         let sameChatAuthErrors = 0
+        // Skip YouTube mode: a real 403 ends this attempt -> hard refresh + new page
+        let directClip403Retry = false
+        // 403 from another AI Studio call (autosave to Drive, token count, ...) while the run goes on
+        let background403: { at: number; err: { status: number; url: string; body: string } } | null = null
+        let background403Escalated = false
+        /**
+         * Before treating an error as a failure: if the answer (HISSA 1 + HISSA 2) is already in the
+         * chat, take it. DOM first, then the answer's three-dot menu -> "Copy as text" (clipboard).
+         */
+        const rescueReadyAnswer = async (why: string): Promise<boolean> => {
+          try {
+            const isFull = (t: string | null | undefined) =>
+              Boolean(t) && !isPromptEchoText(t || '') && /HISSA\s*1\b/i.test(t || '') && /HISSA\s*2\b/i.test(t || '')
+            let text = await this.extractFinalAnswerWithoutThoughts(page).catch(() => '')
+            if (!isFull(text) && isFull(lastCandidateText)) text = lastCandidateText
+            // The copy path waits for the turn to finish: only worth it once the run had time to
+            // write an answer (an error right after Run has nothing to copy).
+            if (!isFull(text) && Date.now() - runStarted > 30_000) {
+              const copied = await this.fetchStudioResultFromTurnOrFallback(page).catch(() => null)
+              if (copied && isFull(copied.text)) text = copied.text
+            }
+            if (!isFull(text)) return false
+            lastCandidateText = text
+            doneIndicator = 'RESCUED_ON_LATE_403'
+            const m = `${jobLabel}: ${why} — but the answer (HISSA 1 + HISSA 2, ${text.length} chars) is already in the chat -> taking it, no retry`
+            this.logStep('result ready -> error ignored', m, 'success')
+            onLog?.('success', m)
+            return true
+          } catch {
+            return false
+          }
+        }
+        /** Skip YouTube mode 403: leave this chat (no Continue) and redo the window on a fresh page. */
+        const startDirectClip403Refresh = async (detail: string) => {
+          sameChatAuthErrors = 0
+          this.reportStudioAccountError('403', jobLabel, onLog)
+          movieFromDriveNext = true
+          directClip403Refresh = true
+          directClip403Retry = true
+          pendingInternalErrorAction = 'hard_refresh_new_page'
+          const m = `${jobLabel}: 403 with the clip uploaded from disk (${detail.slice(0, 100)}) -> no Continue: waiting 15s, then hard refresh + new page; the movie clip is taken from Drive "Recent" (disk upload only if it is not there)`
+          this.logStep('403 (clip upload) -> hard refresh', m, 'warn')
+          onLog?.('warn', m)
+          const until = Date.now() + 15_000
+          while (Date.now() < until) {
+            await this.waitIfPausedOrThrowIfStopped(scope)
+            await new Promise((r) => setTimeout(r, 1000))
+          }
+        }
         let internalErrorDetected = false
         let internalErrorContinueTriedInChat = false
         let quotaContinuePartialText: string | null = null
@@ -7890,43 +8094,41 @@ export class StudioBrowserController {
               })
               .catch(() => false)
 
-            const netPermissionDenied =
+            let netPermissionDenied =
               capturedRunError !== null &&
               (capturedRunError.status === 403 ||
                 /PERMISSION_DENIED|caller does not have permission/i.test(capturedRunError.body))
 
+            // A 403 from another AI Studio call (autosave to Drive, token count, ...) is not the run
+            // failing: the run goes on. A real failure shows its error in the chat (banner check
+            // below), or the run stops without an answer (escalated further below).
+            if (
+              netPermissionDenied &&
+              !domPermissionDenied &&
+              !background403Escalated &&
+              capturedRunError &&
+              !/GenerateContent/i.test(capturedRunError.url)
+            ) {
+              if (!background403) {
+                const rpc =
+                  capturedRunError.url.match(/\/([A-Za-z]+)(?:\?|$)/)?.[1] ||
+                  capturedRunError.url.replace(/^https?:\/\//, '').slice(0, 80)
+                this.logStep(
+                  'background 403 (run goes on)',
+                  `${jobLabel}: 403 from another AI Studio call (${rpc}), not from the run itself -> not a failure; the run goes on (a real failure shows its error in the chat)`,
+                  'info',
+                )
+                background403 = { at: Date.now(), err: capturedRunError }
+              }
+              capturedRunError = null
+              netPermissionDenied = false
+            }
+
             if (domPermissionDenied || netPermissionDenied) {
-              // If HISSA 2 was already generated in the DOM before the late 403 (e.g. background Drive autosave 403),
-              // rescue the completed output immediately instead of discarding it and waiting 15s!
-              if (
-                (hissa2FirstSeenLogged || /HISSA\s*2\b/i.test(lastCandidateText)) &&
-                !isPromptEchoText(lastCandidateText)
-              ) {
-                const candidateNow = await this.extractFinalAnswerWithoutThoughts(page).catch(() => '')
-                const bestCandidate =
-                  candidateNow &&
-                  !isPromptEchoText(candidateNow) &&
-                  candidateNow.length >= lastCandidateText.length
-                    ? candidateNow
-                    : lastCandidateText
-                if (
-                  !isPromptEchoText(bestCandidate) &&
-                  /HISSA\s*1\b/i.test(bestCandidate) &&
-                  /HISSA\s*2\b/i.test(bestCandidate)
-                ) {
-                  lastCandidateText = bestCandidate
-                  doneIndicator = 'RESCUED_ON_LATE_403'
-                  this.logStep(
-                    'late 403 ignored (result ready)',
-                    `${jobLabel}: late 403 PERMISSION_DENIED ignored because HISSA 1 + HISSA 2 already generated (${bestCandidate.length} chars) — proceeding to validate`,
-                    'info',
-                  )
-                  onLog?.(
-                    'info',
-                    `${jobLabel}: late 403 ignored — HISSA 1 + HISSA 2 already generated (${bestCandidate.length} chars), validating result`,
-                  )
-                  break
-                }
+              // Answer already complete in the chat (e.g. 403 from Drive autosave after the run)?
+              // Take it (DOM, else three-dot -> Copy as text) instead of a retry.
+              if (await rescueReadyAnswer('403 PERMISSION_DENIED')) {
+                break
               }
 
               if (!capturedRunError) {
@@ -7944,6 +8146,12 @@ export class StudioBrowserController {
 
               this.logStep('ERROR [run] 403 PERMISSION_DENIED', exactErrLog, 'error')
               onLog?.('error', `${exactErrLog} on ${jobLabel}`)
+
+              // Skip YouTube mode: no Continue -> hard refresh + new page, clip from Drive "Recent"
+              if (directClipMovie) {
+                await startDirectClip403Refresh(bodySnippet)
+                break
+              }
 
               // Same chat first: Continue (after the account cooldown) instead of a new chat
               if (sameChatAuthErrors < MAX_SAME_CHAT_AUTH_ERRORS) {
@@ -8270,6 +8478,16 @@ export class StudioBrowserController {
                   maxInputTokens: effectiveMaxInputTokens,
                 }
               }
+              if (isPermissionDeniedErrorText(errBannerText, capturedRunError?.status)) {
+                if (await rescueReadyAnswer(`403 banner (${errBannerText.slice(0, 60)})`)) {
+                  break
+                }
+                if (directClipMovie) {
+                  await this.markPageErrorBannersHandled(page)
+                  await startDirectClip403Refresh(errBannerText)
+                  break
+                }
+              }
               if (
                 isPermissionDeniedErrorText(errBannerText, capturedRunError?.status) &&
                 sameChatAuthErrors < MAX_SAME_CHAT_AUTH_ERRORS
@@ -8342,6 +8560,24 @@ export class StudioBrowserController {
             const stopVisible = Boolean(stopLoc)
             if (stopVisible) {
               stopEverSeen = true
+            }
+            if (
+              background403 &&
+              !stopVisible &&
+              Date.now() - background403.at > 45_000 &&
+              !/HISSA\s*2\b/i.test(lastCandidateText) &&
+              !(await this.isThinkingOrRunningSpinnerVisible(page).catch(() => false))
+            ) {
+              // The run is not going on and there is no answer: that 403 did stop it after all.
+              this.logStep(
+                'background 403 -> run stopped',
+                `${jobLabel}: no answer and nothing running 45s after the 403 -> handling it as a real 403`,
+                'warn',
+              )
+              capturedRunError = background403.err
+              background403 = null
+              background403Escalated = true
+              continue
             }
 
             if (elapsed >= 2) {
@@ -8808,6 +9044,12 @@ export class StudioBrowserController {
             transientBannerReason = ''
             validationReason = ''
           }
+        }
+
+        if (directClip403Retry && !rawAnswer && (doneIndicator as string | null) !== 'RESCUED_ON_LATE_403') {
+          // Hard refresh + new page at the top of the loop; the attempt is not counted
+          attempt -= 1
+          continue
         }
 
         if (permissionDeniedTriggered) {
