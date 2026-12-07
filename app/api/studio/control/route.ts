@@ -138,6 +138,7 @@ export async function POST(req: NextRequest) {
     ytVisibility?: 'unlisted' | 'private'
     ytAutoDeleteAtEnd?: boolean
     ytMergedSingleUpload?: boolean
+    ytSkipUploadDirectClip?: boolean
     ytUploadConcurrency?: number
     subAction?:
       | 'stop'
@@ -910,6 +911,9 @@ export async function POST(req: NextRequest) {
             : {}),
           ...(body.ytMergedSingleUpload !== undefined
             ? { ytMergedSingleUpload: Boolean(body.ytMergedSingleUpload) }
+            : {}),
+          ...(body.ytSkipUploadDirectClip !== undefined
+            ? { ytSkipUploadDirectClip: Boolean(body.ytSkipUploadDirectClip) }
             : {}),
           ...(body.ytUploadConcurrency !== undefined
             ? { ytUploadConcurrency: Math.max(1, Math.min(5, Math.floor(Number(body.ytUploadConcurrency) || 3))) }

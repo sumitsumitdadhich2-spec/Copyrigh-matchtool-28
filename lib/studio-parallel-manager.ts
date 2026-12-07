@@ -1156,6 +1156,13 @@ export class StudioParallelManager {
   /** Bumped whenever a new run resets the merged upload state. */
   private mergedGen = 0
   /**
+   * This run skips YouTube for the movie: each window's extracted clip is uploaded straight to
+   * AI Studio (setting "Skip YouTube upload"). Fixed when the run starts.
+   */
+  private directClipThisRun = false
+  /** "Token count failed" was seen in this run: every window uses only 3.8 Flash / 3.6 Flash. */
+  private tokenSafeModelsOnly = false
+  /**
    * Token-count probe for the merged video: one window tests it first, the others wait until its
    * token count works (AI Studio says "Token count failed" while it cannot read the video yet).
    */
@@ -2407,6 +2414,7 @@ export class StudioParallelManager {
           this.mergedUploadPromise = null
           this.mergedTokenGate = null
           this.mergedGen += 1
+          this.tokenSafeModelsOnly = false
           this.clipExtractWaitQueue = []
           this.clipExtractActiveCount = 0
           cleanStaleWindowClipPartials(this.scanId)
@@ -3071,6 +3079,19 @@ export class StudioParallelManager {
   private async runWorkerPoolLoop(): Promise<void> {
     let releaseChunkLock: (() => void) | null = null
     try {
+      {
+        const modeCfg = await loadStudioUserConfig(this.username || 'admin').catch(() => null)
+        this.directClipThisRun = Boolean(modeCfg?.ytSkipUploadDirectClip) && this.usingOriginalMovieClips
+        if (this.directClipThisRun) {
+          this.appendCombinedLog({
+            workerId: 'SYS',
+            level: 'INFO',
+            step: 'direct clip mode',
+            message:
+              'Skip YouTube upload is ON: no movie upload to YouTube — each window uploads its extracted clip straight to AI Studio (24 FPS, whole clip); the Short still uses its YouTube link',
+          })
+        }
+      }
       // 1. Acquire strict ticket lock in globalChunkScanCoordinator before launching any Chrome worker
       if (this.scanId && this.scanId !== 'default') {
         let loggedTicketWait = false
@@ -3080,7 +3101,7 @@ export class StudioParallelManager {
           scanTitle: this.scanName || this.scanId,
           onWait: (msg, pos, ticket) => {
             this.waitingForWorkerSlots = true
-            if (!aheadUploadKicked && this.usingOriginalMovieClips && !this.stoppingAll) {
+            if (!aheadUploadKicked && this.usingOriginalMovieClips && !this.directClipThisRun && !this.stoppingAll) {
               aheadUploadKicked = true
               void (async () => {
                 const aheadCfg = await loadStudioUserConfig(this.username || 'admin').catch(() => null)
@@ -3171,7 +3192,7 @@ export class StudioParallelManager {
       const workerPromises: Promise<void>[] = []
 
       let ytPrepPromise: Promise<void> = Promise.resolve()
-      if (this.usingOriginalMovieClips && !this.stoppingAll) {
+      if (this.usingOriginalMovieClips && !this.directClipThisRun && !this.stoppingAll) {
         globalYtStudioController.resetDailyUploadLimitFlag()
         const pendingWins = this.windows
           .filter((w) => w.status === 'QUEUED' && !this.stoppedWindowIds.has(w.id))
@@ -3456,6 +3477,7 @@ export class StudioParallelManager {
         const cleanupCfg = await loadStudioUserConfig(this.username || 'admin')
         if (
           (this.usingOriginalMovieClips || Boolean(cleanupCfg.encryptedYtCookies)) &&
+          !this.directClipThisRun &&
           allWindowsCompleted &&
           !isAnyOtherParallelScanActive(this.scanId)
         ) {
@@ -4058,19 +4080,22 @@ export class StudioParallelManager {
               slot.controller.getGoogleAccountSlot(),
             )) || acctRun.modelMode
           : null
+      const safeOnlyAtPick = this.tokenSafeModelsOnly
       const effectiveWinModel =
         (await getEffectiveModel(
-          fixedModel || cfg.studioModelName,
+          safeOnlyAtPick ? 'Gemini 3.8 Flash' : fixedModel || cfg.studioModelName,
           // Fixed account: its quota order from the current model (Only Neon -> Neon, 3.6 Flash,
           // Hydrogen, Argon). When Neon already runs in 2 windows on this account, the next
           // window takes the next model with a free slot instead of waiting (never a 3rd Neon).
-          fixedModel && acctRun && acctRun.modelMode !== 'auto'
-            ? (() => {
-                const order = allowedModelsForAccountMode(acctRun.modelMode)
-                const i = order.indexOf(fixedModel as (typeof order)[number])
-                return i >= 0 ? [...order.slice(i), ...order.slice(0, i)] : [fixedModel, ...order]
-              })()
-            : undefined,
+          safeOnlyAtPick
+            ? ['Gemini 3.8 Flash', 'Gemini 3.6 Flash']
+            : fixedModel && acctRun && acctRun.modelMode !== 'auto'
+              ? (() => {
+                  const order = allowedModelsForAccountMode(acctRun.modelMode)
+                  const i = order.indexOf(fixedModel as (typeof order)[number])
+                  return i >= 0 ? [...order.slice(i), ...order.slice(0, i)] : [fixedModel, ...order]
+                })()
+              : undefined,
           Date.now(),
           slot.profileDirName,
           undefined,
@@ -4096,12 +4121,20 @@ export class StudioParallelManager {
       // Resolve Short YouTube URL (if saved on scan) and Movie Window YouTube URL (via YT Studio upload or sidecar)
       const latestScanRecord = getScan(this.scanId)
       const shortYoutubeUrl = latestScanRecord?.shortYoutubeUrl || null
-      let movieYoutubeUrl: string | null = latestScanRecord?.movieYoutubeUrl || null
+      // Skip YouTube upload: this window's extracted clip goes straight to AI Studio.
+      const directClip = this.directClipThisRun && Boolean(windowClip)
+      let movieYoutubeUrl: string | null = directClip ? null : latestScanRecord?.movieYoutubeUrl || null
       let movieYoutubeRange: { startSec: number; endSec: number } | null = null
       let isMergedTokenProbe = false
 
       // Single merged upload: this window's part of the one merged video
-      if (windowClip && this.usingOriginalMovieClips && cfg.ytMergedSingleUpload !== false && this.mergedUploadPromise) {
+      if (
+        !directClip &&
+        windowClip &&
+        this.usingOriginalMovieClips &&
+        cfg.ytMergedSingleUpload !== false &&
+        this.mergedUploadPromise
+      ) {
         const mergedRes = await this.mergedUploadPromise.catch(() => null)
         const r = mergedRes?.byWindow.get(win.windowNumber)
         if (mergedRes && r) {
@@ -4116,7 +4149,12 @@ export class StudioParallelManager {
         }
       }
 
-      if (!movieYoutubeRange && windowClip && (this.usingOriginalMovieClips || Boolean(cfg.encryptedYtCookies))) {
+      if (
+        !directClip &&
+        !movieYoutubeRange &&
+        windowClip &&
+        (this.usingOriginalMovieClips || Boolean(cfg.encryptedYtCookies))
+      ) {
         // If a background YT upload promise is already running for this window, await it first
         const existingUploadPromise = this.windowYtUploadPromises?.get(win.id)
         if (existingUploadPromise) {
@@ -4161,7 +4199,10 @@ export class StudioParallelManager {
         }
       }
 
-      win.stage = 'attaching'
+      win.stage = directClip ? 'uploading clip to AI Studio' : 'attaching'
+      if (directClip) {
+        win.summaryText = 'Skip YouTube: uploading the extracted clip straight to AI Studio (24 FPS)'
+      }
       this.persistStateToDisk()
 
       const result = await ctrl.runWindowJob({
@@ -4184,7 +4225,7 @@ export class StudioParallelManager {
         shortEndSec: this.shortDurationSec,
         movieYoutubeUrl,
         movieYoutubeRange,
-        movieDriveFileName: effectiveMovieDriveFileName,
+        movieDriveFileName: directClip ? null : effectiveMovieDriveFileName,
         movieLocalPath: windowClip ? windowClip.clipPath : this.movieLocalPath,
         movieStartSec: win.startSec,
         movieEndSec: win.endSec,
@@ -4200,6 +4241,20 @@ export class StudioParallelManager {
         parallelMode: true,
         maxAttempts: 20,
         measuredTokenRate: this.measuredTokenRate ?? cfg.studioMeasuredTokenRate ?? null,
+        tokenSafeModelsOnly: this.tokenSafeModelsOnly,
+        onTokenSafeModels: () => {
+          if (this.tokenSafeModelsOnly) return
+          this.tokenSafeModelsOnly = true
+          this.appendCombinedLog({
+            workerId,
+            windowId: win.id,
+            windowNumber: win.windowNumber,
+            windowRange: windowRangeStr,
+            level: 'RETRY',
+            step: 'token count failed -> 3.8/3.6 only',
+            message: `Window #${win.windowNumber}: "Token count failed" -> from now on every window of this scan uses only Gemini 3.8 Flash / 3.6 Flash`,
+          })
+        },
         tokenProbe: isMergedTokenProbe
           ? {
               onTokensSettled: (tokens) => this.openMergedTokenGate(win, workerId, windowRangeStr, tokens),
@@ -6422,7 +6477,8 @@ function startMergedPreUploadAhead(scanId: string, isStopping?: () => boolean): 
       if (!scan) return
       const username = scan.ownerUsername || 'admin'
       const cfg = await loadStudioUserConfig(username)
-      if (cfg.ytMergedSingleUpload === false) return
+      // Per-window uploads / Skip YouTube: nothing to upload ahead.
+      if (cfg.ytMergedSingleUpload === false || cfg.ytSkipUploadDirectClip === true) return
       const moviePath = path.join(mgr.getScanMediaDir(), 'movie.mp4')
       if (!fs.existsSync(moviePath) || fs.statSync(moviePath).size <= 0) return
       const hasYt =

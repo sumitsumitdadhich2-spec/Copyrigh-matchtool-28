@@ -95,6 +95,9 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
   const [mergedSingleUpload, setMergedSingleUpload] = useState<boolean>(
     studio?.ytMergedSingleUpload ?? true,
   )
+  const [skipYtDirectClip, setSkipYtDirectClip] = useState<boolean>(
+    studio?.ytSkipUploadDirectClip ?? false,
+  )
   const [uploadConcurrency, setUploadConcurrency] = useState<number>(
     studio?.ytUploadConcurrency ?? 3,
   )
@@ -106,8 +109,15 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
     setVisibility(studio.ytVisibility === 'private' ? 'private' : 'unlisted')
     setAutoDeleteAtEnd(studio.ytAutoDeleteAtEnd ?? true)
     setMergedSingleUpload(studio.ytMergedSingleUpload ?? true)
+    setSkipYtDirectClip(studio.ytSkipUploadDirectClip ?? false)
     setUploadConcurrency(studio.ytUploadConcurrency || 3)
-  }, [studio?.ytVisibility, studio?.ytAutoDeleteAtEnd, studio?.ytMergedSingleUpload, studio?.ytUploadConcurrency])
+  }, [
+    studio?.ytVisibility,
+    studio?.ytAutoDeleteAtEnd,
+    studio?.ytMergedSingleUpload,
+    studio?.ytSkipUploadDirectClip,
+    studio?.ytUploadConcurrency,
+  ])
 
   // Poll / SSE stream for YouTube Studio live snapshot + current scan's parallel window upload state
   useEffect(() => {
@@ -215,6 +225,7 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
     ytVisibility?: 'unlisted' | 'private'
     ytAutoDeleteAtEnd?: boolean
     ytMergedSingleUpload?: boolean
+    ytSkipUploadDirectClip?: boolean
     ytUploadConcurrency?: number
   }) {
     await callYtControl(
@@ -223,6 +234,7 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
         ytVisibility: next.ytVisibility ?? visibility,
         ytAutoDeleteAtEnd: next.ytAutoDeleteAtEnd ?? autoDeleteAtEnd,
         ytMergedSingleUpload: next.ytMergedSingleUpload ?? mergedSingleUpload,
+        ytSkipUploadDirectClip: next.ytSkipUploadDirectClip ?? skipYtDirectClip,
         ytUploadConcurrency: next.ytUploadConcurrency ?? uploadConcurrency,
       },
       'save_settings',
@@ -483,14 +495,41 @@ export function YtStudioPanel({ studio, scanId, scan, onRefresh }: YtStudioPanel
 
           <label className="flex items-center justify-between gap-2 text-xs text-zinc-200 cursor-pointer pt-1">
             <div>
-              <span className="font-medium">Single merged upload (1 video for all windows)</span>
+              <span className="font-medium">Skip YouTube upload (clip direct to AI Studio)</span>
               <p className="text-[10px] text-zinc-400">
-                Saari window clips jod kar sirf 1 video upload; har window AI Studio me apna start/end time
-                lagati hai. Merged upload fail ho to apne aap purana tareeka (har window alag upload).
+                Movie ka YouTube upload band: har window ki extracted clip seedha AI Studio me upload hoti hai
+                (24 FPS, poori clip). Short ka YouTube link pehle jaisa. Result ke time clip ke hisaab se
+                movie ka time apne aap lagta hai.
               </p>
             </div>
             <input
               type="checkbox"
+              checked={skipYtDirectClip}
+              onChange={(e) => {
+                const next = e.target.checked
+                setSkipYtDirectClip(next)
+                void handleSaveSettings({ ytSkipUploadDirectClip: next })
+              }}
+              className="h-4 w-4 accent-amber-500 cursor-pointer"
+            />
+          </label>
+
+          <label
+            className={`flex items-center justify-between gap-2 text-xs text-zinc-200 pt-1 ${
+              skipYtDirectClip ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+            }`}
+          >
+            <div>
+              <span className="font-medium">Single merged upload (1 video for all windows)</span>
+              <p className="text-[10px] text-zinc-400">
+                Saari window clips jod kar sirf 1 video upload; har window AI Studio me apna start/end time
+                lagati hai. Merged upload fail ho to apne aap purana tareeka (har window alag upload).
+                {skipYtDirectClip ? ' (YouTube upload skip ON hai, isliye ye abhi kaam nahi karega.)' : ''}
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              disabled={skipYtDirectClip}
               checked={mergedSingleUpload}
               onChange={(e) => {
                 const next = e.target.checked

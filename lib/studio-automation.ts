@@ -6557,6 +6557,13 @@ export class StudioBrowserController {
       onTokensSettled: (tokens: number) => void
       onTokenCountFailed: (failCount: number, waitMin: number) => void
     } | null
+    /**
+     * "Token count failed" was already seen in this scan: run only on Gemini 3.8 Flash /
+     * 3.6 Flash (they can count the video when the other models cannot).
+     */
+    tokenSafeModelsOnly?: boolean
+    /** This job hit "Token count failed" and moved to 3.8 / 3.6 Flash (the scan follows). */
+    onTokenSafeModels?: () => void
     onLog?: (level: 'info' | 'warn' | 'error' | 'success', msg: string) => void
   }): Promise<
     | { status: 'shrink_needed'; tokenCount: number; maxInputTokens: number }
@@ -6654,10 +6661,21 @@ export class StudioBrowserController {
     let tokenCountLongWaits = 0
     let tokenWaitHardRefresh = false
 
+    // "Token count failed": only these two models can count the video -> from then on the job
+    // (and the scan) uses nothing else, whatever the account's model setting is.
+    const TOKEN_SAFE_MODELS: string[] = ['Gemini 3.8 Flash', 'Gemini 3.6 Flash']
+    const isTokenSafeModel = (m: string) =>
+      TOKEN_SAFE_MODELS.some((t) => canonicalizeStudioModelName(t) === canonicalizeStudioModelName(m))
+    let tokenSafeOnly = Boolean(params.tokenSafeModelsOnly)
+
     // Allowed models: Argon, Gemini 3.8 Flash, Hydrogen, Neon, Gemini 3.6 Flash (never Carbon / 3.7).
     // Max windows per model (STUDIO_MODEL_MAX_WINDOWS, e.g. Argon 2) via this.profileDirName lease.
     const chosenModel = canonicalizeStudioModelName(
-      accountFixedModel || modelName || userCfg.studioModelName || DEFAULT_STUDIO_MODEL_NAME,
+      tokenSafeOnly
+        ? modelName && isTokenSafeModel(modelName)
+          ? modelName
+          : TOKEN_SAFE_MODELS[0]
+        : accountFixedModel || modelName || userCfg.studioModelName || DEFAULT_STUDIO_MODEL_NAME,
     )
     // Fixed model account -> the chain is just that model: every fallback (403 / 503 / quota /
     // internal error) stays on it, and the model picker never falls back to another model.
@@ -6672,13 +6690,25 @@ export class StudioBrowserController {
           return i >= 0 ? [...order.slice(i), ...order.slice(0, i)] : [chosenModel, ...order]
         })()
       : []
-    const MODEL_FALLBACK_CHAIN = accountFixedModel
-      ? fixedQuotaChain
-      : buildStudioFallbackCycle(chosenModel)
-    this.allowedModelsForJob = accountFixedModel ? [...fixedQuotaChain] : null
+    const tokenSafeChainFrom = (start: string): string[] => {
+      const i = TOKEN_SAFE_MODELS.findIndex(
+        (t) => canonicalizeStudioModelName(t) === canonicalizeStudioModelName(start),
+      )
+      return i > 0 ? [...TOKEN_SAFE_MODELS.slice(i), ...TOKEN_SAFE_MODELS.slice(0, i)] : [...TOKEN_SAFE_MODELS]
+    }
+    let MODEL_FALLBACK_CHAIN: string[] = tokenSafeOnly
+      ? tokenSafeChainFrom(chosenModel)
+      : accountFixedModel
+        ? fixedQuotaChain
+        : buildStudioFallbackCycle(chosenModel)
+    this.allowedModelsForJob = tokenSafeOnly
+      ? [...TOKEN_SAFE_MODELS]
+      : accountFixedModel
+        ? [...fixedQuotaChain]
+        : null
     /** 403 / internal-error retries: a fixed account stays on its current model. */
     const retryChainFor = (current: string): string[] =>
-      accountFixedModel ? [canonicalizeStudioModelName(current)] : MODEL_FALLBACK_CHAIN
+      accountFixedModel && !tokenSafeOnly ? [canonicalizeStudioModelName(current)] : MODEL_FALLBACK_CHAIN
     this.logStep(
       'account settings',
       `${jobLabel}: Account ${this.googleAccountSlot} -> model ${
@@ -6687,7 +6717,9 @@ export class StudioBrowserController {
             ? `${accountFixedModel} (set: Only ${accountSetModel}, its quota is used up; order ${accountQuotaOrder.join(' -> ')})`
             : `ONLY ${accountFixedModel}${accountQuotaOrder.length > 1 ? ` (on quota end: ${accountQuotaOrder.slice(1).join(' -> ')})` : ''}`
           : `Auto (start ${chosenModel})`
-      } · thinking ${effectiveThinkingLevel}${acctRun.thinking === 'default' ? ' (default)' : ''}`,
+      } · thinking ${effectiveThinkingLevel}${acctRun.thinking === 'default' ? ' (default)' : ''}${
+        tokenSafeOnly ? ' · "Token count failed" seen in this scan -> ONLY Gemini 3.8 Flash / 3.6 Flash' : ''
+      }`,
       'info',
     )
     const formatQuotaResetTime = async (): Promise<string> => {
@@ -7291,7 +7323,9 @@ export class StudioBrowserController {
           let pollCount = 0
           let failedChipPolls = 0
           let triedFailedChipResave = false
-          const tokenWaitDeadline = Date.now() + 60_000
+          // A clip uploaded from disk can take longer to be counted than a YouTube link.
+          const tokenWaitSec = movieYoutubeUrl ? 60 : 120
+          const tokenWaitDeadline = Date.now() + tokenWaitSec * 1000
 
           while (Date.now() < tokenWaitDeadline) {
             await new Promise((r) => setTimeout(r, 1000))
@@ -7386,7 +7420,7 @@ export class StudioBrowserController {
 
         if (tokens === null) {
           throw new Error(
-            `Token counter never settled for all attached video chips after 60s on ${jobLabel} — retrying in fresh chat`,
+            `Token counter never settled for all attached video chips after ${movieYoutubeUrl ? 60 : 120}s on ${jobLabel} — retrying in fresh chat`,
           )
         } else if (settledTokens === null) {
           throw new Error(
@@ -9231,6 +9265,52 @@ export class StudioBrowserController {
         // the video yet. The probe window (merged upload) waits 10 min, hard refreshes and tests
         // again until it works; any other window does the same after 3 failures in a row (max 6
         // waits). These waits never use up the window's attempts.
+        if (/Token count failed/i.test(msg) && !tokenSafeOnly) {
+          tokenSafeOnly = true
+          MODEL_FALLBACK_CHAIN = [...TOKEN_SAFE_MODELS]
+          this.allowedModelsForJob = [...TOKEN_SAFE_MODELS]
+          try {
+            params.onTokenSafeModels?.()
+          } catch {
+            /* ignore */
+          }
+          if (!isTokenSafeModel(activeModelName)) {
+            const prevModel = activeModelName
+            const safeModel = await getEffectiveModel(
+              TOKEN_SAFE_MODELS[0],
+              MODEL_FALLBACK_CHAIN,
+              Date.now(),
+              this.profileDirName,
+              undefined,
+              {
+                isAborted: () => this.isStopping(scope),
+                onWaitForSlot: (m) => {
+                  this.logStep('waiting for model slot', `${jobLabel}: ${m}`, 'info')
+                  onLog?.('info', `${jobLabel}: ${m}`)
+                },
+              },
+            )
+            await this.waitIfPausedOrThrowIfStopped(scope)
+            if (!safeModel) {
+              const resetTimeStr = await formatQuotaResetTime()
+              throw new Error(
+                `NEEDS_ATTENTION: "Token count failed" -> sirf Gemini 3.8 Flash / 3.6 Flash is video ko count karte hain, lekin dono ka quota khatam (Account ${this.googleAccountSlot}), reset ${resetTimeStr} par`,
+              )
+            }
+            activeModelName = safeModel
+            this.activeModelName = activeModelName
+            activeModelIndex = Math.max(
+              0,
+              MODEL_FALLBACK_CHAIN.findIndex((m) => m.toLowerCase() === activeModelName.toLowerCase()),
+            )
+            const switchLog = `${jobLabel}: "Token count failed" on ${prevModel} -> switching to ${safeModel} (from now on only Gemini 3.8 Flash / 3.6 Flash), fresh chat at once (attempt not counted)`
+            this.logStep('token count failed -> model switch', switchLog, 'warn')
+            onLog?.('warn', switchLog)
+            tokenCountFailStreak = 0
+            attempt -= 1
+            continue
+          }
+        }
         if (/Token count failed/i.test(msg) && movieYoutubeUrl) {
           tokenCountFailStreak += 1
           const isProbe = Boolean(params.tokenProbe) && !tokenProbePassed

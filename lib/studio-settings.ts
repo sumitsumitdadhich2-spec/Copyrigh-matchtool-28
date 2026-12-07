@@ -164,6 +164,11 @@ export interface StudioUserConfig {
   ytAutoDeleteAtEnd?: boolean
   /** Merge all window clips into ONE YouTube upload; each window uses its start/end in AI Studio (default true). */
   ytMergedSingleUpload?: boolean
+  /**
+   * Skip YouTube for the movie: each window's extracted clip is uploaded straight to AI Studio
+   * (24 FPS, 0 -> clip end). The Short still goes by its YouTube link. Default false.
+   */
+  ytSkipUploadDirectClip?: boolean
   ytUploadConcurrency?: number
   updatedAt: number
 }
@@ -206,6 +211,7 @@ export interface PublicStudioSettings {
   ytVisibility: 'unlisted' | 'private' | 'public'
   ytAutoDeleteAtEnd: boolean
   ytMergedSingleUpload: boolean
+  ytSkipUploadDirectClip: boolean
   ytUploadConcurrency: number
   driveConnected: boolean
   driveConnectedEmail: string | null
@@ -285,6 +291,7 @@ export const DEFAULT_STUDIO_CONFIG: StudioUserConfig = {
   ytVisibility: 'unlisted',
   ytAutoDeleteAtEnd: true,
   ytMergedSingleUpload: true,
+  ytSkipUploadDirectClip: false,
   ytUploadConcurrency: DEFAULT_YT_UPLOAD_CONCURRENCY,
   updatedAt: 0,
 }
@@ -432,6 +439,7 @@ export async function loadStudioUserConfig(username: string): Promise<StudioUser
           : 'unlisted',
     ytAutoDeleteAtEnd: raw?.ytAutoDeleteAtEnd !== undefined ? Boolean(raw.ytAutoDeleteAtEnd) : true,
     ytMergedSingleUpload: raw?.ytMergedSingleUpload !== undefined ? Boolean(raw.ytMergedSingleUpload) : true,
+    ytSkipUploadDirectClip: raw?.ytSkipUploadDirectClip === true,
     ytUploadConcurrency: Math.max(
       1,
       Math.min(10, Math.round(Number(raw?.ytUploadConcurrency) || DEFAULT_YT_UPLOAD_CONCURRENCY)),
@@ -992,6 +1000,7 @@ export async function getPublicStudioSettings(username: string): Promise<PublicS
     ytVisibility: cfg.ytVisibility ?? 'unlisted',
     ytAutoDeleteAtEnd: cfg.ytAutoDeleteAtEnd !== undefined ? Boolean(cfg.ytAutoDeleteAtEnd) : true,
     ytMergedSingleUpload: cfg.ytMergedSingleUpload !== undefined ? Boolean(cfg.ytMergedSingleUpload) : true,
+    ytSkipUploadDirectClip: cfg.ytSkipUploadDirectClip === true,
     ytUploadConcurrency: cfg.ytUploadConcurrency ?? DEFAULT_YT_UPLOAD_CONCURRENCY,
     driveConnected,
     driveConnectedEmail: cfg.driveConnectedEmail ?? null,
